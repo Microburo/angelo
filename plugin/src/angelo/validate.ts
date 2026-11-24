@@ -120,7 +120,7 @@ function checkToken(token: Token, where: string, out: Problem[]): void {
       return;
     case "lh":
     case "ls":
-      if (!NUM.test(value) && !PCT.test(value)) bad("number or percentage expected");
+      if (!NUM.test(value) && !PCT.test(value) && !(token.key === "lh" && value === "auto")) bad(token.key === "lh" ? "number, percentage or auto expected" : "number or percentage expected");
       return;
     case "fill":
     case "regionfill":

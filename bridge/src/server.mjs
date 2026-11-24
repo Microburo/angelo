@@ -28,8 +28,8 @@
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { caseName, makeRpc, stagePage } from "../../tools/web-lib.mjs";
@@ -308,7 +308,16 @@ async function inTurn(agent, run, left = null) {
 
 const notes = createNotes({
   send: sendPlugin,
-  call: (method, params, timeout) => inTurn(null, () => callPlugin(method, params, timeout)),
+  // a plugin call made by the notes: in the Figma line like any /rpc call, as `agent` when it has one
+  call: async (method, params, { agent = null, left = null, timeout = DEFAULT_TIMEOUT } = {}) => {
+    inflight++;
+    try {
+      await pluginSoon();
+      return await inTurn(agent, () => callPlugin(method, params, timeout), left);
+    } finally {
+      inflight--;
+    }
+  },
   panelOpen: pluginOpen,
   log,
 });
@@ -500,46 +509,51 @@ const handle = async (request, response) => {
       json(200, { result: selection, cached: true, at: selectionAt });
       return;
     }
-    // `rid`: a client that resends a call it is not sure went through (connection reset) gets
-    // the first one's outcome, the call never runs twice
-    const rid = typeof payload.rid === "string" && payload.rid ? payload.rid.slice(0, 80) : null;
-    const seen = rid ? recentCalls.get(rid) : null;
-    if (seen) {
-      seen.watchers++;
-      const { status: code, body } = await seen.outcome;
-      json(code, { ...body, replay: true });
-      return;
-    }
-    let gone = false;
-    let hungUp;
-    const record = rid ? { watchers: 0, at: Date.now(), outcome: null } : null;
-    const left = {
-      promise: new Promise((r) => (hungUp = r)),
-      gone: () => gone && !(record && record.watchers > 0),
-    };
-    response.on("close", () => {
-      if (!response.writableFinished) {
-        gone = true;
-        hungUp();
-      }
-    });
-    const outcome = rpcOutcome(method, payload.params, left);
-    if (record) {
-      record.outcome = outcome;
-      recentCalls.set(rid, record);
-      for (const [key, r] of recentCalls) if (Date.now() - r.at > RID_TTL) recentCalls.delete(key);
-      // a call that never ran may be sent again for real
-      outcome.then((o) => o.notRun && recentCalls.get(rid) === record && recentCalls.delete(rid));
-    }
-    const { status: code, body } = await outcome;
+    const { status: code, body } = await once(response, payload.rid, (left) => rpcOutcome(method, payload.params, left));
     json(code, body);
     return;
   }
 
-  if (await notes.http(request, url, json, readJson)) return;
+  if (await notes.http(request, url, json, readJson, (rid, run) => once(response, rid, run))) return;
 
   json(404, { error: "unknown: " + url.pathname });
 };
+
+// Runs `run(left)` (→ { status, body, notRun }) once per `rid`. A client that resends a call it is
+// not sure went through (connection reset) gets the first one's outcome, marked `replay: true`,
+// and the call never runs twice; a duplicate that arrives meanwhile waits for it. `left`: the
+// caller hung up (a call still queued for Figma is then dropped, unless a duplicate waits for it).
+// A call that never ran (`notRun`) may be sent again for real. Without a rid, it simply runs.
+async function once(response, ridValue, run) {
+  const rid = typeof ridValue === "string" && ridValue ? ridValue.slice(0, 80) : null;
+  const seen = rid ? recentCalls.get(rid) : null;
+  if (seen) {
+    seen.watchers++;
+    const { status, body } = await seen.outcome;
+    return { status, body: { ...body, replay: true } };
+  }
+  let gone = false;
+  let hungUp;
+  const record = rid ? { watchers: 0, at: Date.now(), outcome: null } : null;
+  const left = {
+    promise: new Promise((r) => (hungUp = r)),
+    gone: () => gone && !(record && record.watchers > 0),
+  };
+  response.on("close", () => {
+    if (!response.writableFinished) {
+      gone = true;
+      hungUp();
+    }
+  });
+  const outcome = run(left);
+  if (record) {
+    record.outcome = outcome;
+    recentCalls.set(rid, record);
+    for (const [key, r] of recentCalls) if (Date.now() - r.at > RID_TTL) recentCalls.delete(key);
+    outcome.then((o) => o.notRun && recentCalls.get(rid) === record && recentCalls.delete(rid));
+  }
+  return outcome;
+}
 
 // The outcome of one /rpc call, as { status, body, notRun }
 async function rpcOutcome(method, rawParams, left) {
@@ -547,7 +561,7 @@ async function rpcOutcome(method, rawParams, left) {
   try {
     // a note id on a write: the plugin captures a revert, stored behind the note's Undo
     let params = rawParams;
-    const noteId = params && typeof params === "object" && (method === "apply" || method === "exec" || method === "text") && params.note != null ? String(params.note) : null;
+    const noteId = params && typeof params === "object" && (method === "apply" || method === "exec") && params.note != null ? String(params.note) : null;
     // `revert: true` with no note: the caller keeps the patch itself (tools/stress, scripts)
     const ownRevert = !noteId && params && typeof params === "object" && params.revert === true;
     if (params && typeof params === "object" && "note" in params) {
@@ -619,8 +633,17 @@ let jobStopped = false;
 // the running job is a model run (tools/autofix.mjs), not a build: agents' calls go through
 let jobAgent = false;
 let lastStatus = null;
-// frames built and waiting for their self-correction
+// frames built and waiting for their self-correction: { id, name, build } (build: seconds it took)
 const toCorrect = [];
+// a correction chain is on (fixer, model pass, re-measure): the job slot is free for a few ms
+// between two of its jobs, where a second check or a restart would cut the chain
+let correcting = false;
+// frames corrected since their last build → gaps left at the end of that correction
+const corrected = new Map();
+// the next frame waiting for its correction, if any
+const drain = () => {
+  if (toCorrect.length) onCheck(toCorrect.shift(), null).catch((e) => status(`autofix: ${e.message || e}`, true));
+};
 
 function status(text, done = false) {
   lastStatus = { text, done, at: Date.now() };
@@ -631,7 +654,8 @@ function status(text, done = false) {
 const AUTOFIX_LIMIT = Number(process.env.ANGELO_AUTOFIX_TIMEOUT) || 10 * 60 * 1000;
 
 // Runs one repo tool against the file open in Figma; null when started, else the reason.
-// `next`: a job to start once this one ends unstopped (desktop then phone)
+// `next`: a job to start once this one ends unstopped (desktop then phone), given the exit code
+// and the seconds this one took
 // `limit`: ms after which the job is killed with its tools; what was queued behind it still runs
 async function runJob(name, args, next, limit) {
   if (job) return `busy: ${job}`;
@@ -702,19 +726,40 @@ async function runJob(name, args, next, limit) {
     kills.forEach(clearTimeout);
     job = null;
     jobChild = null;
-    log(`${name} exit ${code}${jobStopped ? " (stopped)" : timedOut ? " (timeout)" : ""}`);
+    const s = ((Date.now() - t0) / 1000).toFixed(1);
+    log(`${name} exit ${code}${jobStopped ? " (stopped)" : timedOut ? " (timeout)" : ""} · ${s} s`);
     // a job that dies before its build leaves the staged frame's cursor held
     if (code !== 0) releaseCursor();
-    const s = ((Date.now() - t0) / 1000).toFixed(1);
     // self-correction is part of web-to-figma (skill step 6): every built frame is checked then
     // fixed in place once the build chain (desktop, then phone) is over; a stop drops the queue
-    if (jobStopped) toCorrect.length = 0;
-    else if (built && name.startsWith("web-to-figma")) toCorrect.push({ id: built, name });
+    if (jobStopped) {
+      toCorrect.length = 0;
+      correcting = false;
+      autoJob?.finish("Arrêtée.");
+    } else if (built && name.startsWith("web-to-figma")) {
+      // a frame built twice before its turn is corrected once, on its latest state
+      const at = toCorrect.findIndex((f) => f.id === built);
+      if (at >= 0) toCorrect.splice(at, 1);
+      corrected.delete(built);
+      toCorrect.push({ id: built, name, build: Number(s) });
+    }
     const chained = next && !jobStopped;
     const correct = !chained && !jobStopped && toCorrect.length > 0;
     status(jobStopped ? `stopped after ${s} s` : timedOut ? `${name.split(" ")[0]} timed out after ${Math.round(limit / 1000)} s: killed, the frame stays as it was` : code === 0 ? `done in ${s} s` : `failed (${code}): ${error || last}`, !chained && !correct);
-    if (chained) next().then((refused) => refused && status(refused, true));
-    else if (correct) onCheck(toCorrect.shift(), null).catch((e) => status(`autofix: ${e.message || e}`, true));
+    if (chained)
+      Promise.resolve()
+        .then(() => next(code, Number(s)))
+        .catch((e) => `${name.split(" ")[0]}: ${e.message || e}`)
+        .then((refused) => {
+          if (!refused) return;
+          // what was to follow did not start: said and logged, and the frames built so far are still
+          // corrected (a job that took the slot meanwhile runs them at its own end)
+          log(`after ${name}: ${refused}`);
+          const waits = refused.startsWith("busy");
+          status(refused, !waits && !toCorrect.length);
+          if (!waits) drain();
+        });
+    else if (correct) drain();
   };
   child.on("error", (e) => {
     error = e.message;
@@ -792,46 +837,164 @@ const webCaseOf = (name) => {
   const base = join(ROOT, "tests/web", caseName(m[1]) + (m[2] ? `-${m[2]}` : ""));
   // a frozen case (expect.json) keeps its capture: the latest run sits in last/
   const dir = existsSync(join(base, "expect.json")) && existsSync(join(base, "last/capture.json")) ? join(base, "last") : base;
-  return existsSync(join(dir, "capture.json")) && existsSync(join(dir, "page.jpg")) ? dir : null;
+  // the fixer measures against capture.json alone: a failed browser screenshot (no page.jpg) must not skip the correction
+  return existsSync(join(dir, "capture.json")) ? dir : null;
 };
 
 // The panel's check on one selected frame: a web build is fixed in place against its capture by
 // tools/web-fix.mjs (deterministic, seconds: sizes, alignment, spacing, page height and fill), which
 // then runs the compare (missing images placed again); only what it leaves off (fix.json `rest`, with
 // node ids) goes to Claude (autofix --issues). Anything else is checked by the plugin itself (`web: false`)
-const FIX_REST_MAX = 20; // lines of fix.json `rest` sent to Claude at most
-async function onCheck({ id, name }, ws) {
-  // the reference is contextual: the page frame the node sits in (its top-level ancestor) names the web case
-  let top = null;
-  if (typeof id === "string") {
-    try {
-      const code = `const n = await figma.getNodeByIdAsync(${JSON.stringify(id)}); let t = n; while (t.parent && t.parent.type !== "PAGE") t = t.parent;
+const FIX_REST_MAX = 20; // lines of fix.json `rest` sent to Claude at most, per pass
+// a model pass costs minutes against seconds for the fixer: one by default, on what is worth it only
+const FIX_PASSES = Number(process.env.ANGELO_FIX_PASSES ?? 1);
+const FIX_MODEL_MIN = 8; // px: a smaller gap is left to the report (icons, logos a few px off), not to a model
+// a gap worth a model run: a line count, or a place off by FIX_MODEL_MIN px or more; a leaf the fixer
+// could not pair ("captured but not found") is a measurement question, not a patch
+const worthModel = (line) => {
+  if (/lines instead of/.test(line)) return true;
+  const m = /off by x (-?\d+) y (-?\d+)/.exec(line);
+  return !!m && Math.max(Math.abs(+m[1]), Math.abs(+m[2])) >= FIX_MODEL_MIN;
+};
+// the auto-correction's line in the notes panel: one short step per stage, a closing line
+let autoJob = null;
+const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
+// a stage's name in the panel's lines (the log keeps the English one)
+const STAGE_FR = { build: "construction", "web-fix": "corrections", model: "Claude", "re-measure": "mesure" };
+async function onCheck({ id, name, build }, ws) {
+  const t0 = Date.now();
+  // a frame from the queue takes the chain at once (no await before): nothing slips in between
+  const queued = !ws;
+  let mine = false;
+  if (queued) {
+    // the slot is taken (a job that slipped in, a panel check): back in line, that job's end runs it
+    if (job || correcting) return void toCorrect.unshift({ id, name, build });
+    mine = correcting = true;
+  }
+  try {
+    // the reference is contextual: the page frame the node sits in (its top-level ancestor) names the web case
+    let top = null;
+    if (typeof id === "string") {
+      try {
+        const code = `const n = await figma.getNodeByIdAsync(${JSON.stringify(id)}); let t = n; while (t.parent && t.parent.type !== "PAGE") t = t.parent;
 const a = n.absoluteBoundingBox, b = t.absoluteBoundingBox;
 return { id: t.id, name: t.name, box: a && b ? [a.x - b.x, a.y - b.y, a.width, a.height].map(Math.round) : null };`;
-      top = (await inTurn(null, () => callPlugin("exec", { code, label: "check · reference" }, DEFAULT_TIMEOUT))).value || null;
-    } catch {}
+        top = (await inTurn(null, () => callPlugin("exec", { code, label: "check · reference", quiet: true }, DEFAULT_TIMEOUT))).value || null;
+      } catch {}
+    }
+    const dir = top && webCaseOf(top.name);
+    if (!dir) {
+      if (ws) return ws.send(JSON.stringify({ type: "check", web: false }));
+      // queued after a build but no case to compare against (no capture.json): the next one, or done
+      correcting = false;
+      log(`autofix skipped: no reference for ${top?.name ?? id}`);
+      status(`autofix skipped: no reference for ${top?.name ?? id}`, !toCorrect.length);
+      drain();
+      return;
+    }
+    if (!queued) {
+      // a panel check while a job or a chain runs: refused, the running one keeps its line in the panel
+      if (job || correcting) return status(`busy: ${job || "auto-correction"}`, false);
+      mine = correcting = true;
+    }
+    autoJob?.finish("Interrompue.");
+    const line = (autoJob = notes.job({ title: `Correction automatique · ${top.name}`, node: { id: top.id, name: top.name, type: "FRAME" } }));
+    // seconds per stage, the build's included when the frame comes from the queue
+    const stages = build ? [["build", build]] : [];
+    // the end of the chain, whatever the way out: timings to the log and the panel, slot freed, next frame
+    const close = (text, line2, { left = null, done = true } = {}) => {
+      correcting = false;
+      const total = ((build || 0) + (Date.now() - t0) / 1000).toFixed(1);
+      const times = (names) => `${stages.map(([k, s]) => `${names ? names[k] : k} ${s} s`).join(" · ")}${stages.length ? " · " : ""}total ${total} s`;
+      log(`timing ${top.name}: ${times()}`);
+      if (left != null) corrected.set(top.id, left);
+      line.finish(`${text} ${times(STAGE_FR)}`);
+      status(`${line2} · ${times()}`, done && !toCorrect.length);
+      if (done) drain();
+    };
+    // a step of the chain that throws ends the chain: the panel's line is closed, the slot freed
+    const guard = (fn) => (...a) => fn(...a).catch((e) => close(`Interrompue : ${e.message || e}`, `autofix: ${e.message || e}`));
+    const stopped = (refused) => close(`Pas lancée : ${refused}`, refused, { done: !refused.startsWith("busy") });
+    // the fixer's fix.json, only when this run wrote it: a fixer that died before leaves the previous
+    // run's file, which would be read as this page's gaps (or as "no gap" when there is none)
+    const stamp = () => {
+      try {
+        return statSync(join(dir, "fix.json")).mtimeMs;
+      } catch {
+        return 0;
+      }
+    };
+    let before = 0;
+    const measured = () => {
+      try {
+        if (stamp() === before) return null;
+        const f = JSON.parse(readFileSync(join(dir, "fix.json"), "utf8"));
+        return { fixed: (f.fixed || []).length, left: f.rest || [] };
+      } catch {
+        return null;
+      }
+    };
+    // dry = measure only: no patch, no compare (the first run placed the images, a model pass moves none)
+    const fixer = (dry, next) => {
+      before = stamp();
+      return runJob(`${dry ? "re-measure" : "auto-correction"} ${top.name}`, (file) => ["tools/web-fix.mjs", dir, "--file", file, "--root", top.id, ...(dry ? ["--dry", "--no-compare"] : [])], next);
+    };
+    // a frame already corrected since its build is measured first: the fixer is not idempotent on
+    // every page (a second run shifts the root again), so it runs again only if the measure moved
+    const again = corrected.has(top.id);
+    // what the fixer could not settle, a short list with its nodes: the only thing worth a model run.
+    // Looped: each pass takes the first FIX_REST_MAX lines, then a dry fixer run measures again; it
+    // stops on an empty list, a pass that did not shrink it, or FIX_PASSES passes
+    const rest = guard(async (pass, before, stage, code, s) => {
+      stages.push([stage, s]);
+      const m = measured();
+      if (!m) return close(`Mesure impossible${code ? ` (code ${code})` : ""} : la page reste telle quelle.`, `${top.name}: no measure${code ? ` (exit ${code})` : ""}, see the bridge log`);
+      const left = m.left;
+      const gaps = `${plural(left.length, "écart")} restant${left.length > 1 ? "s" : ""}`;
+      if (pass === 1 && stage === "re-measure") {
+        if (left.length > corrected.get(top.id)) {
+          line.step(`${gaps} contre ${corrected.get(top.id)} à la dernière mesure : corrections directes (${s} s)`);
+          const refused = await fixer(false, (c, t) => rest(1, Infinity, "web-fix", c, t));
+          return refused ? stopped(refused) : null;
+        }
+        line.step(`Déjà corrigée, rien n'a bougé : ${gaps} (${s} s)`);
+      } else if (pass === 1) line.step(`${plural(m.fixed, "correction")} directe${m.fixed > 1 ? "s" : ""}, ${gaps} (${s} s)`);
+      else line.step(`Passe ${pass - 1} : ${gaps} (mesure ${s} s)`);
+      const worth = left.filter(worthModel);
+      if (worth.length && left.length < before && pass <= FIX_PASSES) {
+        line.step(`Passe ${pass} sur ${FIX_PASSES} : Claude reprend ${Math.min(worth.length, FIX_REST_MAX)} écarts de ${FIX_MODEL_MIN} px ou plus`);
+        const measure = guard(async (c, t) => {
+          stages.push(["model", t]);
+          line.step(`Passe ${pass} terminée (${t} s), mesure`);
+          const refused = await fixer(true, (c2, t2) => rest(pass + 1, left.length, "re-measure", c2, t2));
+          return refused ? stopped(refused) : null;
+        });
+        const refused = await runJob(`autofix ${name} · pass ${pass}`, (file) => ["tools/autofix.mjs", "--file", file, "--root", top.id, "--case", dir, "--pass", String(pass), "--issues", JSON.stringify(worth.slice(0, FIX_REST_MAX))], measure, AUTOFIX_LIMIT);
+        return refused ? stopped(refused) : null;
+      }
+      const small = left.length && !worth.length ? `, aucun de ${FIX_MODEL_MIN} px ou plus` : "";
+      close(
+        !left.length ? "Identique à la capture." : `Il reste ${plural(left.length, "écart")}${small}${pass > 1 ? ` après ${plural(pass - 1, "passe")}` : ""}${left.length >= before ? " : la dernière passe n'a rien gagné" : ""}.`,
+        left.length ? `${top.name}: ${left.length} gap(s) left after ${pass - 1} pass(es), report in ${relative(ROOT, dir)}/${pass > 1 ? "autofix.md" : "fix.json"}` : `${top.name}: matches the capture`,
+        { left: left.length }
+      );
+      return null;
+    });
+    line.step(again ? "Déjà corrigée : mesure seule" : "Mesure de la page et corrections directes");
+    const refused = await fixer(again, (c, t) => rest(1, Infinity, again ? "re-measure" : "web-fix", c, t));
+    if (!refused) return;
+    if (queued && refused.startsWith("busy")) {
+      // a job took the slot while the reference was read: back in line, that job's end runs it
+      correcting = false;
+      line.finish(`Reportée : ${refused}`);
+      toCorrect.unshift({ id, name, build });
+      return;
+    }
+    stopped(refused);
+  } catch (error) {
+    if (mine) correcting = false;
+    throw error;
   }
-  const dir = top && webCaseOf(top.name);
-  if (!dir) {
-    if (ws) return ws.send(JSON.stringify({ type: "check", web: false }));
-    // queued after a build but no case to compare against (no page.jpg): the next one, or done
-    status(`autofix skipped: no reference for ${top?.name ?? id}`, !toCorrect.length);
-    if (toCorrect.length) return onCheck(toCorrect.shift(), null);
-    return;
-  }
-  // what the fixer could not settle, a short list with its nodes: the only thing worth a model run
-  const rest = async () => {
-    let left = [];
-    try {
-      left = JSON.parse(readFileSync(join(dir, "fix.json"), "utf8")).rest || [];
-    } catch {}
-    if (left.length) return runJob(`autofix ${name}`, (file) => ["tools/autofix.mjs", "--file", file, "--root", top.id, "--case", dir, "--issues", JSON.stringify(left.slice(0, FIX_REST_MAX))], null, AUTOFIX_LIMIT);
-    if (toCorrect.length) return onCheck(toCorrect.shift(), null).then(() => null);
-    status(`${top.name}: matches the capture`, true);
-    return null;
-  };
-  const refused = await runJob(`auto-correction ${top.name}`, (file) => ["tools/web-fix.mjs", dir, "--file", file, "--root", top.id], rest);
-  if (refused) status(refused, true);
 }
 
 // What the panel's own check could not settle on a node (lint, # warn with several answers): Claude fixes it
@@ -1066,7 +1229,7 @@ server.on("upgrade", (request, socket, head) => {
 
 // ---------- life cycle: one bridge per port, replaced cleanly ----------
 
-const busy = () => Boolean(job || staging || capturing || pending.size || inflight);
+const busy = () => Boolean(job || staging || capturing || pending.size || inflight || correcting || toCorrect.length);
 
 // Stop without leaving anyone hanging: the running job and its tools end, calls in flight get
 // a clear error, the plugin is told why its socket closes (it reconnects by itself).

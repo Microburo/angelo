@@ -1,6 +1,6 @@
 // Revert patches: what a note's Undo puts back.
 //
-// Capture is opt-in (`revert: true` on apply / exec / text, set by the bridge when
+// Capture is opt-in (`revert: true` on apply / exec, set by the bridge when
 // the call names a note), so a plain write pays nothing. Before-states are taken
 // before the write; at the end only what really changed goes into the patch, so a
 // node read but left alone costs nothing on Undo.
@@ -8,7 +8,7 @@
 // Patch shape (newest first per key, the bridge prepends later batches):
 //   move  [{id, parentId, index, width, height}]  put back into its old parent
 //   swap  [{id, componentId, componentKey}]        old main component of an instance
-//   text  [{id, segments}]                         ranges of a text job
+//   text  [{id, segments}]                         ranges of a text that was mixed
 //   set   [{id, props}]                            layer fields, x/y/width/height
 //   bind  [{id, field, variableId}]                variable bindings (null unbinds)
 //   variables [{id, name, description, valuesByMode}]
@@ -108,6 +108,23 @@ function instancePropsOf(node: any): Record<string, unknown> {
   return out;
 }
 
+// `textStyleId` rides along: a range edit detaches the text style, Undo links it again
+const SEG_FIELDS = ["fontName", "fontSize", "letterSpacing", "lineHeight", "textStyleId"] as const;
+
+/** Ranges of a text with mixed font, size or spacing (null for any other node; `always`: even when uniform now). */
+function mixedSegments(node: any, always = false): any[] | null {
+  if (node.type !== "TEXT") return null;
+  try {
+    if (!always && !["fontName", "fontSize", "letterSpacing", "lineHeight"].some((f) => typeof node[f] === "symbol")) return null;
+    return node.getStyledTextSegments(SEG_FIELDS).map((s: any) => ({
+      start: s.start, end: s.end, fontName: s.fontName, fontSize: s.fontSize, letterSpacing: s.letterSpacing, lineHeight: s.lineHeight,
+      ...(s.textStyleId ? { textStyleId: s.textStyleId } : {}),
+    }));
+  } catch {
+    return null;
+  }
+}
+
 interface Kept {
   node: SceneNode;
   props: Record<string, unknown>;
@@ -115,6 +132,7 @@ interface Kept {
   instanceProps: Record<string, unknown>;
   parentId: string | null;
   index: number;
+  segments: any[] | null;
   main: Promise<ComponentNode | null> | null;
   // Free-positioned children of a frame without auto-layout: turning auto-layout on moves them
   // all, and turning it back off leaves them where the flow put them
@@ -147,6 +165,7 @@ export class RevertLog {
       instanceProps: instancePropsOf(scene),
       parentId: parent ? parent.id : null,
       index: parent && "children" in parent ? (parent as any).children.indexOf(scene) : -1,
+      segments: mixedSegments(scene),
       main: scene.type === "INSTANCE" ? scene.getMainComponentAsync().catch(() => null) : null,
       kids: freeKidsOf(scene),
     });
@@ -204,6 +223,8 @@ export class RevertLog {
         delete props.x;
         delete props.y;
       }
+      // A text that was mixed has no single value to `set`: its ranges go back one by one
+      if (k.segments && JSON.stringify(mixedSegments(node, true)) !== JSON.stringify(k.segments)) out.text.push({ id, segments: k.segments });
       const parent = node.parent;
       const index = parent && "children" in parent ? parent.children.indexOf(node) : -1;
       if (k.parentId && (!parent || parent.id !== k.parentId || index !== k.index)) {

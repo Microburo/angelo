@@ -1,20 +1,18 @@
-// Ported from Retoucher (https://github.com/alicorak/retoucher), MIT License, Copyright (c) 2026 Ali Çorak. See THIRD_PARTY_LICENSES.
 // Notes watcher: pushes each new note from the Angelo panel to stdout, one JSON
 // line per note, with the path of the Angelo read of its target (Monitor
 // truncates long events, so the read itself goes to a file). Meant to run under Claude
 // Code's Monitor tool, so the session is woken by notes instead of holding a
-// blocking note_wait call. Keeps the panel's "Claude ready" on while it runs.
+// blocking note_get wait call. Keeps the panel's "Claude ready" on while it runs.
 //
 //   node bridge/src/watch.mjs        (npm run notes-watch)
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { noteLine } from "./note-line.mjs";
 import { figmaRunning, makeClient } from "./client.mjs";
 
-const BASE = `http://127.0.0.1:${Number(process.env.ANGELO_PORT ?? 8787)}`;
 const DATA = process.env.ANGELO_DATA || join(homedir(), ".angelo", "notes");
 const SEEN = join(DATA, "watch-seen.json"); // survives a re-arm: a note is pushed once
 const HOLD = 280000;
@@ -31,25 +29,16 @@ const saveSeen = () => {
   writeFileSync(SEEN, JSON.stringify(seen));
 };
 
-async function call(path, body, timeout = 15000, method = body === undefined ? "GET" : "POST") {
-  const response = await fetch(BASE + path, {
-    method,
-    headers: { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.error) throw new Error(payload.error || `bridge ${response.status}`);
-  return payload;
-}
-
 const client = makeClient({ role: "watch", entry: fileURLToPath(import.meta.url) });
+// never starts the bridge by itself: the loop below does, and only while Figma is open
+const call = (path, body, timeout = 15000) =>
+  client.call(path, { method: body === undefined ? "GET" : "POST", body, timeout, start: false });
 
 // Every 4 s: "Claude ready" in the panel, hello to the bridge (role and version), and a look at
 // this file's own source, since a watcher cannot swap its code while it runs.
 let told = false;
 setInterval(() => {
-  fetch(`${BASE}/presence`, { method: "POST" }).catch(() => {});
+  call("/presence", {}, 4000).catch(() => {});
   client.hello().catch(() => {});
   if (!told && client.outdated()) {
     told = true;
@@ -58,35 +47,40 @@ setInterval(() => {
 }, 4000);
 
 // A new note is claimed at once (the panel shows Working without waiting for Claude's first
-// turn): the bridge gives it an agent (main or a free helper). Then the read of its first
-// target, made in that agent's own read session so it voids no other agent's sid, and its
-// before picture. Follow-ups carry no read: the agent may be applying on its last one.
+// turn): the bridge gives it an agent (main or a free helper), reads its first target in that
+// agent's own session and takes its before picture, in one call. The read goes to a file.
 // null = all agents busy, the note comes back once one is free.
 async function claim(it) {
-  let agent = null;
+  let got;
   try {
-    agent = (await call(`/notes/${it.id}`, { status: "working" }, 15000, "PATCH")).agent;
+    got = await call(`/notes/${it.id}/claim`, {}, 150000);
   } catch (error) {
     if (/agents busy/.test(error.message)) return null;
+    return { agent: "main", read: null };
   }
-  agent = agent || "main";
-  if (it.scope === "file" || !it.nodes.length) return { agent, read: null };
-  let read = null;
-  if (!it.unread) {
-    try {
-      const { result } = await call("/rpc", { method: "read", params: { target: it.nodes[0].id, agent } }, 120000);
-      read = join(DATA, "reads", `${it.id}.angelo`);
-      mkdirSync(dirname(read), { recursive: true });
-      writeFileSync(read, result.angelo);
-    } catch (error) {
-      read = `read failed: ${error.message}`;
-    }
-  }
+  if (!got.read) return { agent: got.agent, read: got.readError ? `read failed: ${got.readError}` : null };
+  const read = join(DATA, "reads", `${it.id}.angelo`);
+  mkdirSync(dirname(read), { recursive: true });
+  writeFileSync(read, got.read);
+  return { agent: got.agent, read };
+}
+
+// The panel lists skills and models per note: published once at start. Skills = every installed
+// SKILL.md (frontmatter name and description), models = Claude Code's own aliases.
+async function publishOffers() {
+  const dir = join(homedir(), ".claude", "skills");
+  const skills = [];
   try {
-    const { result } = await call("/rpc", { method: "export", params: { id: it.nodes[0].id, maxPx: 1600, agent } }, 120000);
-    await call(`/notes/${it.id}/snapshot`, { kind: "before", image: result.data });
+    for (const entry of readdirSync(dir)) {
+      try {
+        const head = readFileSync(join(dir, entry, "SKILL.md"), "utf8").split("---")[1] || "";
+        const field = (key) => (new RegExp(`^${key}:\\s*(.+)$`, "m").exec(head)?.[1] || "").replace(/^["']|["']$/g, "");
+        skills.push({ name: field("name") || entry, description: field("description").slice(0, 200) });
+      } catch {}
+    }
   } catch {}
-  return { agent, read };
+  const models = [{ id: "haiku", name: "Haiku" }, { id: "sonnet", name: "Sonnet" }, { id: "opus", name: "Opus" }];
+  return Promise.all([skills.length && call("/skills", { skills }), call("/models", { models })]);
 }
 
 // A short target goes inline (its tree section only), so a simple note needs no file read.
@@ -106,8 +100,13 @@ function inlineTree(path) {
 const QUIET = 8000;
 let downSince = 0;
 let down = false;
+let offered = false;
 for (;;) {
   try {
+    if (!offered) {
+      await publishOffers();
+      offered = true;
+    }
     const items = await call("/notes/wait", { timeout: HOLD, seen }, HOLD + 10000);
     if (down) emit({ status: "bridge back" });
     down = false;
@@ -117,10 +116,10 @@ for (;;) {
       if (it.status === "pending") {
         const got = await claim(it);
         if (!got) continue;
-        it.agent = got.agent;
+        Object.assign(it, { agent: got.agent, status: "working" });
         read = got.read;
-      }
-      seen[it.id] = it.status === "pending" ? "claimed" : it.updatedAt;
+        seen[it.id] = "claimed";
+      } else seen[it.id] = it.userAt || it.updatedAt;
       emit(read ? { note: noteLine(it), read, ...inlineTree(read) } : { note: noteLine(it) });
     }
     if (items.length) saveSeen();

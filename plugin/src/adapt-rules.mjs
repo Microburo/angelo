@@ -2,7 +2,7 @@
 // read by the plugin (H.adapt) and by tools/adapt-check.mjs.
 //
 // Color token: { id?, kind: "variable"|"style"|"raw", name, r, g, b, opacity } (channels 0..1)
-// Text token: { id?, name, family, style, size }
+// Text token: { id?, name, family, style, size, lh? } (lh: line height in px, null = auto)
 
 const linear = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
 
@@ -77,7 +77,19 @@ export const textDistance = (a, b) =>
 // the run keeps its own font and size, reported for the eye to judge.
 export const FAR_TEXT = 1;
 
-export const nearestText = (t, list) => {
+// A faithful build (a site page drawn from its capture) binds a run only to a style it already is: same family,
+// style, size and line height. Anything nearer than that still changes the glyphs or the lines, and the self-
+// correction then puts the site's metrics back, one text at a time.
+export const sameText = (t, s) =>
+  t.family === s.family && t.style === s.style && Math.abs(t.size - s.size) <= 0.5
+  // a value merely in use (no style) carries no line height: setting it leaves the run's own
+  && (s.lh === undefined || ((t.lh ?? null) === null || s.lh === null ? (t.lh ?? null) === s.lh : Math.abs(t.lh - s.lh) <= 0.5));
+
+export const nearestText = (t, list, { exact = false } = {}) => {
+  if (exact) {
+    const s = list.find((x) => sameText(t, x));
+    return list.length ? (s ? { token: s, dist: 0, far: false } : { token: list[0], dist: Infinity, far: true }) : null;
+  }
   let best = null, dist = Infinity;
   for (const s of list) {
     const d = textDistance(t, s);

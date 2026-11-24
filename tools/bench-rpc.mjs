@@ -145,11 +145,11 @@ for (const [label, call] of Object.entries(calls)) {
 }
 
 // ── notes: what an idle watching session sends to the panel, and a write kept on a note
-if (tools.some((t) => t.name === "note_wait")) {
+if (tools.some((t) => t.name === "note_get")) {
   await wait(300);
   pushed = 0;
   const t0 = performance.now();
-  await client.callTool({ name: "note_wait", arguments: { timeout_sec: 1 } });
+  await client.callTool({ name: "note_get", arguments: { wait: 1 } });
   await wait(9000);
   const sec = (performance.now() - t0) / 1000;
   console.log(`${"idle watching: frames to panel".padEnd(34)} ${String(pushed).padStart(8)} in ${sec.toFixed(0)} s`);
@@ -167,10 +167,10 @@ if (tools.some((t) => t.name === "note_wait")) {
   const steps = [];
   for (let i = 0; i < 100; i++) {
     const t = performance.now();
-    await client.callTool({ name: "note_step", arguments: { id: created.id, text: `Placing ${i} of 100` } });
+    await client.callTool({ name: "note_apply", arguments: { id: created.id, ops: [{ step: `Placing ${i} of 100` }] } });
     steps.push(performance.now() - t);
   }
-  row("note_step", steps);
+  row("note_apply step", steps);
 }
 await client.close();
 plugin.close();

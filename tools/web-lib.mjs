@@ -30,10 +30,12 @@ let ridSeq = 0;
 const RID_BASE = `${process.pid.toString(36)}-${Date.now().toString(36)}`;
 // label: optional short name shown in the plugin's activity list instead of the code's first line
 // quiet: no cursor pass after the exec (see runExec), for tools chaining many small execs
-export const makeRpc = (file, { quiet = false } = {}) => async (code, label) => {
+// agent: the name on the cursor of a visible exec (main by default). The bridge holds a call with
+// an agent behind a running web-to-figma build: pass it from a model job (autofix) only.
+export const makeRpc = (file, { quiet = false, agent } = {}) => async (code, label) => {
   // rid: a resend of this exact call gets the first one's outcome from the bridge, never a second run
   const rid = `${RID_BASE}-${++ridSeq}`;
-  const body = JSON.stringify({ method: "exec", rid, params: { code, file, label, ...(quiet && { quiet }) } });
+  const body = JSON.stringify({ method: "exec", rid, params: { code, file, label, ...(quiet && { quiet }), ...(agent && { agent }) } });
   if (Buffer.byteLength(body) > RPC_MAX) throw new Error(`exec too large: ${Buffer.byteLength(body)} > ${RPC_MAX} (${code.trim().slice(0, 80)}…)`);
   // a keep-alive socket closed by the bridge during a long pause (downloads) resets once: sent again
   // under the same rid, so a call that did reach the bridge is answered, not run twice

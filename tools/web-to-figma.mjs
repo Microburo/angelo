@@ -2,13 +2,12 @@
 // site fonts, the build into that same frame, then the check against the page screenshot.
 // Usage: node tools/web-to-figma.mjs <url> [--file <Figma file>] [--out tests/web/<case>] [web-build options]
 //        --capture <capture.json> : a capture made elsewhere (browser extension), the capture step is skipped
-//        --faithful : keep the site's look in a file that has its own tokens
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { adaptToFile, caseName, makeRpc, stagePage, sheetFaces, swapSections, pluginFile } from "./web-lib.mjs";
+import { caseName, makeRpc, stagePage, sheetFaces, swapSections, pluginFile } from "./web-lib.mjs";
 import { releaseCursor } from "./web-finish.mjs";
 
 const args = process.argv.slice(2);
@@ -42,7 +41,7 @@ const name = opt("--name", mobile ? `${host} · ${view}` : host);
 // a headless --part: only those blocks are captured, rebuilt in a staging frame, then swapped into the
 // full-page frame of the same name (the extension names it by its own rule: pass --home then)
 const home = opt("--home") || (parts.length && !given ? name : undefined);
-const rest = args.slice(1).filter((a, i, all) => !OWN.includes(a) && !OWN.includes(all[i - 1]) && a !== "--faithful");
+const rest = args.slice(1).filter((a, i, all) => !OWN.includes(a) && !OWN.includes(all[i - 1]));
 const dir = dirname(fileURLToPath(import.meta.url));
 const t0 = Date.now();
 // a hung step must not hold the bridge's one job slot for good
@@ -97,17 +96,7 @@ return page.children.some((n) => n.name === ${JSON.stringify(board)});`);
   // the build checked against the page screenshot: what drifts or differs is corrected next
   // --fix: an image the check finds missing or empty is placed again (no picture left out)
   await step("page comparison", () => node("web-compare.mjs", out, "--file", file, "--root", root, "--fix"));
-  // after the check, which measures fidelity to the page: from here the frame follows the file's rules, not the site's
-  if (!args.includes("--faithful")) await step("file adaptation", async () => {
-    // a section going into a full-page frame leaves its staging frame: width and grid are the page's business
-    const a = await adaptToFile(rpc, root, { grid: !(home && parts.length) });
-    if (a.error) throw new Error(`${a.error}, the site rendering is kept`);
-    if (a.skipped) console.log("adaptation: no style or variable in this file, the site rendering is kept");
-    else {
-      console.log(`adaptation: ${a.nodes} nodes in ${a.ms} ms · ${a.tokens.colors} colors, ${a.tokens.texts} texts, ${a.tokens.grids} grids (${a.source.colors}/${a.source.texts}) · bound ${a.bound}, unbound ${a.unbound}, gradients ${a.gradients}${a.grid ? ` · grid ${a.grid}` : ""}`);
-      for (const k of ["far", "missingFonts", "failed"]) if (a[k]?.length) console.log(`  ${k} : ${a[k].join(" · ")}`);
-    }
-  });
+  // the site's colors, fonts and grid are kept: never adapted to the file's tokens (the designer's rule)
   // a section already in the full-page frame is rebuilt there, in place (the check above ran on the
   // rebuilt section alone); not found there = it stays in its own frame
   if (home && parts.length) await step("in-place redo", async () => {

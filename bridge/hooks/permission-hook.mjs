@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Ported from Retoucher (https://github.com/alicorak/retoucher), MIT License, Copyright (c) 2026 Ali Çorak. See THIRD_PARTY_LICENSES.
 // Claude Code PermissionRequest hook: asks the permission in the angelo Figma panel instead of the terminal,
 // only while the panel is open and Claude is working on a note. Otherwise, or after WAIT_MS without an
 // answer, it prints nothing and Claude Code asks in the terminal as usual. The angelo tools that only read
@@ -14,13 +13,12 @@ const out = (decision) => {
 };
 const passThrough = () => process.exit(0); // no decision: the terminal asks
 
-// note_text changes the file, so the designer still decides it
-const SAFE = /^mcp__angelo__(angelo_status|angelo_read|angelo_expand|note_(?!text$)[a-z_]+)$/;
+// the reading tools and the two note tools; angelo_apply / local_figma_use change the file, the designer decides
+const SAFE = /^mcp__angelo__(angelo_status|angelo_read|angelo_expand|note_get|note_apply)$/;
 
 const MCP_TITLES = {
   local_figma_use: "Edit the Figma file",
   angelo_apply: "Edit the Figma file",
-  note_text: "Change text in the Figma file",
 };
 function describe(tool, input = {}) {
   const json = (s) => JSON.stringify(s, null, 2);
@@ -57,4 +55,4 @@ const p = await askPanel({ kind: "permission", ...describe(tool, input.tool_inpu
 if (!p) passThrough();
 if (p.decision === "once") out({ behavior: "allow" });
 if (p.decision === "always") out({ behavior: "allow", updatedPermissions: updates });
-out({ behavior: "deny", message: "The designer declined this in the Figma panel. Do not retry it; say in the note what you could not do, or ask with note_ask." });
+out({ behavior: "deny", message: "The designer declined this in the Figma panel. Do not retry it; say in the note what you could not do, or ask with note_apply ask." });

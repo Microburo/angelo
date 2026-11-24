@@ -1,6 +1,8 @@
 // Shared by the Claude Code hooks: talk to the local angelo bridge, find the note Claude is on,
-// wait for the panel's answer. Feature port of Retoucher's hooks (MIT, Copyright (c) 2026 Ali Çorak).
-// Any failure (bridge down, panel closed) returns null: the hook then prints nothing and the terminal asks.
+// wait for the panel's answer. Any failure (bridge down, panel closed) returns null: the hook then
+// prints nothing and the terminal asks. A hook never starts the bridge.
+import { bridgeCall } from "../src/client.mjs";
+
 export const BASE = `http://127.0.0.1:${process.env.ANGELO_PORT || 8787}`;
 
 export const readStdin = () =>
@@ -10,16 +12,7 @@ export const readStdin = () =>
     process.stdin.on("end", () => resolve(s));
   });
 
-export async function call(path, { method = "GET", body, timeout = 2000 } = {}) {
-  const r = await fetch(BASE + path, {
-    method,
-    signal: AbortSignal.timeout(timeout),
-    headers: { "content-type": "application/json" },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  if (!r.ok) throw new Error(String(r.status));
-  return r.json();
-}
+export const call = (path, { method = "GET", body, timeout = 2000 } = {}) => bridgeCall(BASE, path, { method, body, timeout });
 
 // The panel takes over only while it is open and Claude is on a note; otherwise the person is at the terminal.
 export async function noteInPanel() {

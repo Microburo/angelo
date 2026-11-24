@@ -24,4 +24,4 @@ Requires Node.js 20 or later.
 
 ## License
 
-MIT. The Notes feature ports Retoucher (MIT), see THIRD_PARTY_LICENSES.
+MIT. The Notes feature is inspired by Retoucher (MIT), see THIRD_PARTY_LICENSES.

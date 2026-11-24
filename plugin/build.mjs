@@ -96,16 +96,37 @@ const webCore = {
   plugins: [grammarData],
 };
 
-// The iframe only gets ui.html: the engine goes inside it, escaped so its text can't close the script.
+// The notes panel: its modules in one script for the UI iframe. It shares the bar script's globals, so it
+// is not minified and has no wrapper beyond the IIFE.
+const panel = {
+  entryPoints: [join(root, "src/panel/index.ts")],
+  outfile: join(root, "dist/panel.js"),
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2021",
+  logLevel: "info",
+};
+
+// A script's text, escaped so it can't close the page's <script>.
+const escapeScript = (js) => js.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
+
+// The iframe only gets ui.html: the engine, the panel script and the panel styles go inside it.
 async function copyUi() {
   const core = await readFile(join(root, "dist/web-core.js"), "utf8").catch(() => "");
+  const panelJs = await readFile(join(root, "dist/panel.js"), "utf8").catch(() => "");
+  const panelCss = await readFile(join(root, "src/panel/panel.css"), "utf8");
   const html = await readFile(join(root, "src/ui.html"), "utf8");
-  const inline = core.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
+  const inline = escapeScript(core);
   // Build stamp: in the page (sent to the bridge in the plugin's hello) and beside it, so the
   // bridge can tell a plugin still running the previous build.
   const code = await readFile(join(root, "dist/code.js"), "utf8").catch(() => "");
-  const stamp = createHash("sha256").update(html).update(core).update(code).digest("hex").slice(0, 12);
-  await writeFile(join(root, "dist/ui.html"), html.replace("/* web-core */", () => inline).replace("/* angelo-build */", stamp));
+  const stamp = createHash("sha256").update(html).update(core).update(panelJs).update(panelCss).update(code).digest("hex").slice(0, 12);
+  await writeFile(join(root, "dist/ui.html"), html
+      .replace("/* web-core */", () => inline)
+      .replace("/* panel */", () => escapeScript(panelJs))
+      .replace("/* panel-css */", () => panelCss)
+      .replace("/* angelo-build */", stamp));
   await writeFile(join(root, "dist/build.txt"), stamp);
 }
 const copyUiOnEnd = {
@@ -122,17 +143,21 @@ if (watch) {
   });
   const grammarCtx = await esbuild.context(grammar);
   const coreCtx = await esbuild.context({ ...webCore, plugins: [grammarData, copyUiOnEnd] });
+  const panelCtx = await esbuild.context({ ...panel, plugins: [copyUiOnEnd] });
   await ctx.watch();
   await grammarCtx.watch();
   await coreCtx.watch();
+  await panelCtx.watch();
   const { watch } = await import("node:fs");
-  watch(join(root, "src/ui.html"), () => {
-    copyUi().then(() => console.log("ui.html copied"));
-  });
+  for (const file of ["src/ui.html", "src/panel/panel.css"])
+    watch(join(root, file), () => {
+      copyUi().then(() => console.log(`${file} copied`));
+    });
   console.log("watching plugin sources…");
 } else {
   await esbuild.build(options);
   await esbuild.build(grammar);
   await esbuild.build(webCore);
+  await esbuild.build(panel);
   await copyUi();
 }

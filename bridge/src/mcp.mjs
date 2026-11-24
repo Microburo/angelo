@@ -16,7 +16,7 @@ import { z } from "zod";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.ANGELO_PORT ?? 8787);
-const BASE = `http://127.0.0.1:${PORT}`;
+const BASE = `http://127.0.0.1:${PORT}`; // shown by angelo_status
 
 const MAX_RESULT = 50_000; // chars — anti context-blowup cap on exec results
 
@@ -42,35 +42,11 @@ setInterval(async () => {
 }, HELLO_MS).unref();
 client.hello().catch(() => {});
 
-// The bridge is assumed up: a call costs one round trip, not a health probe
-// plus a call. Only a refused connection starts the bridge and retries. A
-// closed plugin is reported by the bridge itself (503 "plugin disconnected").
-// Any other failure (reset, socket closed, undici's 300 s header timeout) may come after the
+// The bridge is assumed up: a call costs one round trip, not a health probe plus a call. Only a
+// refused connection starts the bridge and retries (client.fetch, same rid). A closed plugin is
+// reported by the bridge itself (503 "plugin disconnected"). Any other failure may come after the
 // bridge took the call: a write sent again would run twice, so it is reported, never replayed.
-const refusedBeforeSend = (error) => {
-  const code = error?.cause?.code ?? error?.code;
-  return code === "ECONNREFUSED" || code === "ENOENT" || code === "EADDRNOTAVAIL";
-};
-async function bridgeFetch(path, method, body, timeout) {
-  const call = () =>
-    fetch(BASE + path, {
-      method,
-      headers: { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: timeout ? AbortSignal.timeout(timeout) : undefined,
-    });
-  try {
-    return await call();
-  } catch (error) {
-    if (error.name === "TimeoutError") throw error;
-    if (!refusedBeforeSend(error)) {
-      const why = error?.cause?.code || error?.cause?.message || error.message;
-      throw new Error(`bridge connection lost during the call (${why}) — the call may have run in Figma: read before retrying`);
-    }
-    if (!(await ensureBridge())) throw new Error(`bridge unreachable on ${BASE} (npm run bridge)`);
-    return call();
-  }
-}
+const bridgeFetch = (path, method, body, timeout) => client.fetch(path, { method, body, timeout });
 
 async function rpc(method, params, extra) {
   const response = await bridgeFetch("/rpc", "POST", { method, params, ...extra });
@@ -86,18 +62,6 @@ async function rpc(method, params, extra) {
 // another agent's sid.
 const AGENT_ARG = z.any().optional().describe('your agent name when the note was handed to you (e.g. "Berta"); default "main"');
 const agentName = (a) => (typeof a === "string" && /^[A-Za-z][\w-]{0,39}$/.test(a) ? a : "main");
-
-// `finish` on a change call: the note is answered and done right after a successful change.
-async function finishAfter(note, finish, focus) {
-  if (note == null || typeof finish !== "string" || !finish.trim()) return "";
-  const ids = Array.isArray(focus) ? focus.filter((f) => typeof f === "string") : [];
-  try {
-    await finishNote(String(note), finish, ids);
-    return `#${note} done`;
-  } catch (error) {
-    return `#${note} not finished: ${error.message} (call note_finish)`;
-  }
-}
 
 function text(value) {
   return { content: [{ type: "text", text: value }] };
@@ -131,8 +95,7 @@ server.registerTool(
       code: z.any().optional().describe("Plugin API JS (`figma`, `H` in scope), top-level await + return"),
       file: z.any().optional().describe("Expected figma.root.name — refused in any other file"),
       note: z.any().optional().describe("Note id being worked on: the change is recorded behind the note's Undo button (fetched nodes and up to 400 layers below are kept; create nodes with H.frame/H.text, H.keep(node) anything else, `undo` names what is not covered)"),
-      finish: z.any().optional().describe("with note: reply text — on success the note is marked done (simple note = this one call, no note_finish)"),
-      focus: z.any().optional().describe("with finish: changed layer ids (default: the note's targets)"),
+      finish: z.any().optional().describe("with note: reply text — on success the note is marked done (simple note = this one call)"),
       agent: AGENT_ARG,
     },
     annotations: {
@@ -142,7 +105,7 @@ server.registerTool(
       openWorldHint: true,
     },
   },
-  async ({ code, file, note, agent, finish, focus }) => {
+  async ({ code, file, note, agent, finish }) => {
     if (typeof code !== "string" || code.trim() === "") {
       return fail(
         "`code` parameter required (non-empty string) — Figma Plugin API JS, `figma` and `H` in scope."
@@ -183,7 +146,7 @@ server.registerTool(
         body.slice(0, MAX_RESULT) +
         `\n… [truncated: ${body.length} chars in total — return less data]`;
     }
-    const done = await finishAfter(note, finish, focus);
+    const done = await finishNote(note, finish, { soft: true });
     const head = [where, result.undo ? `(undo ${result.undo})` : "", done].filter(Boolean).join(" ");
     return { content: [{ type: "text", text: head ? `${head}\n${body}` : body }, ...images] };
   }
@@ -194,10 +157,18 @@ server.registerTool(
   {
     title: "Angelo status",
     description:
-      "Angelo channel state: bridge, Figma plugin, file and current selection (ids, names, sizes). Call before angelo_read when unsure.",
-    inputSchema: {},
+      "Angelo channel state: bridge, Figma plugin, file and current selection (ids, names, sizes). Call before angelo_read when unsure. fonts: lists the fonts installed here instead.",
+    inputSchema: { fonts: z.any().optional().describe('part of a family name, e.g. "Waldenburg" ("" = all)') },
   },
-  async () => {
+  async ({ fonts }) => {
+    if (typeof fonts === "string") {
+      try {
+        const list = (await rpc("fonts", { query: fonts })).fonts;
+        return text(list.length ? list.map((f) => `${f.family}: ${f.styles.join(", ")}`).join("\n") : "(no matching fonts)");
+      } catch (error) {
+        return fail(String(error.message || error));
+      }
+    }
     const state = await ensureBridge();
     if (!state) return text(`bridge: not running on ${BASE}\nstart it with: npm run bridge`);
     const lines = [
@@ -271,7 +242,7 @@ server.registerTool(
       "Batch of typed ops on nodes of the last read. Props use the read vocabulary: at:10,20 · wh:320x48 · " +
       "gap:16 · pad:24,16 · align:between,center · size:fill,hug · r:8 · fill:c.surface.default | #FFF | " +
       "p.gray-6 · stroke:1 inside #EBEBEB (0,0,1,0 = per side) · font:t.display-l | \"TWK Everett Regular 56\" · " +
-      "text:\"…\" · lh ls case deco talign rot op autosize hidden:on|off · regionfill:inherit (VEC, from a # warn line). gap/pad/r take a number or a " +
+      "text:\"…\" · fs:24|+2 family:\"X\" style:Bold (each run keeps its weight/size; seg:0-6 limits font, fs, family, style, lh, ls to that range) · lh (or auto) ls case deco talign rot op autosize hidden:on|off · regionfill:inherit (VEC, from a # warn line). gap/pad/r take a number or a " +
       "variable label (pad:s.gap-16 binds, pad:16 unbinds). Instances: ref:(cmp.button){size:l,state:hover} " +
       "switches component/variants (overrides survive), ov:{label=\"Send\", icon=on} sets instance props " +
       "(INSTANCE_SWAP takes a cmp.* label). Ops: {op:\"set\", id, props} · {op:\"insert\", parent, " +
@@ -282,14 +253,13 @@ server.registerTool(
       "checked before any write: an unread node, a node changed since the read or an invalid prop refuses the " +
       "whole batch; an op Figma refuses mid-batch rolls it back. One batch = one undo step; the reply is the real " +
       "diff (header counts nodes really changed, `unchanged` = already as asked). Not expressible (gradient, image, " +
-      "mixed text, vectors) → local_figma_use.",
+      "vectors) → local_figma_use.",
     inputSchema: {
       ops: z.any().describe("ops list (see description), 200 max per batch"),
       sid: z.any().optional().describe("read number — refused if a later read replaced it"),
       file: z.any().optional().describe("expected figma.root.name — refused in any other file"),
       note: z.any().optional().describe("note id being worked on: the batch is recorded behind the note's Undo button"),
-      finish: z.any().optional().describe("with note: reply text — on success the note is marked done (simple note = this one call, no note_finish)"),
-      focus: z.any().optional().describe("with finish: changed layer ids (default: the note's targets)"),
+      finish: z.any().optional().describe("with note: reply text — on success the note is marked done (simple note = this one call)"),
       agent: AGENT_ARG,
     },
     annotations: {
@@ -299,7 +269,7 @@ server.registerTool(
       openWorldHint: true,
     },
   },
-  async ({ ops, sid, file, note, agent, finish, focus }) => {
+  async ({ ops, sid, file, note, agent, finish }) => {
     if (!Array.isArray(ops) || ops.length === 0) {
       return fail("`ops` parameter required: non-empty list of ops {op, …}.");
     }
@@ -315,7 +285,7 @@ server.registerTool(
     }
 
     const where = result.file ? `[${result.file} › ${result.page}]` : "";
-    const done = await finishAfter(note, finish, focus);
+    const done = await finishNote(note, finish, { soft: true });
     const head = [where, result.undo ? `(undo ${result.undo})` : "", done].filter(Boolean).join(" ");
     return text(head ? `${head}\n${result.angelo}` : result.angelo);
   }
@@ -323,7 +293,6 @@ server.registerTool(
 
 
 // ---------- notes: the designer's requests from the plugin panel (bridge/src/notes.mjs) ----------
-// Ported from Retoucher (MIT, Copyright (c) 2026 Ali Çorak — see THIRD_PARTY_LICENSES).
 
 async function api(path, { method = "GET", body, timeout = 15000 } = {}) {
   const response = await bridgeFetch(path, method, body, timeout);
@@ -332,278 +301,169 @@ async function api(path, { method = "GET", body, timeout = 15000 } = {}) {
   return payload;
 }
 
-// Reply + done in one go. The after picture follows in the background: the designer sees the
-// answer at once, the before/after pair shows up a moment later. focus defaults to the targets.
-async function finishNote(id, text, focus, images) {
-  if (!focus?.length) focus = ((await api(`/notes/${id}`)).nodes || []).map((n) => n.id);
-  if (focus.length) await api(`/notes/${id}`, { method: "PATCH", body: { focus } });
-  await api(`/notes/${id}/messages`, { method: "POST", body: { from: "claude", text, status: "done", images } });
-  if (focus.length) {
-    rpc("export", { id: focus[0], maxPx: 1600 })
-      .then(({ data }) => api(`/notes/${id}/snapshot`, { method: "POST", body: { kind: "after", image: data } }))
-      .catch(() => {});
-  }
-}
-
-// "Claude ready" stays on in the panel for a while after each wait, as long as the session watches
-let watchingUntil = 0;
-setInterval(() => {
-  if (Date.now() < watchingUntil) fetch(`${BASE}/presence`, { method: "POST" }).catch(() => {});
-}, 4000).unref();
-
-const seen = new Map();
-
 const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
-const readImages = (list) =>
-  (Array.isArray(list) ? list : []).map((im) => ({
-    mime: MIME[String(im.path).split(".").pop().toLowerCase()] || "image/png",
-    data: readFileSync(im.path).toString("base64"),
-    link: im.link,
-    caption: im.caption,
+const readImages = (paths) =>
+  (Array.isArray(paths) ? paths : []).map((p) => ({
+    mime: MIME[String(p).split(".").pop().toLowerCase()] || "image/png",
+    data: readFileSync(String(p)).toString("base64"),
   }));
-const imagesArg = z
-  .array(z.object({ path: z.string(), link: z.string().optional(), caption: z.string().optional() }))
-  .optional()
-  .describe("pictures shown under the message (references, versions): [{ path, link?, caption? }]");
-const noteId = z.union([z.string(), z.number()]).describe('note id, e.g. "15"');
 
-async function waitAnswer(promptId, waitSec) {
-  const wait = Math.max(1, Math.min(Number(waitSec) || 45, 280)) * 1000;
-  const p = await api(`/permissions/${promptId}?wait=${wait}`, { timeout: wait + 5000 }).catch(() => null);
-  if (!p) return "that question is gone (expired or answered elsewhere)";
-  if (p.status === "answered") {
-    return p.decision === "skip"
-      ? "The designer skipped the questions: decide with the most sensible default and say which in the note."
-      : JSON.stringify({ answers: p.answers }, null, 2);
+// Reply + done in one go (the bridge picks the changed layers from the note's revert patch and
+// takes the "after" picture). Soft = after a change call: a failure is a line, not an error.
+async function finishNote(id, reply, { images, soft } = {}) {
+  if (id == null || typeof reply !== "string" || !reply.trim()) return "";
+  try {
+    await api(`/notes/${id}/finish`, { method: "POST", body: { text: reply, images: readImages(images) } });
+    return `#${id} done`;
+  } catch (error) {
+    if (!soft) throw error;
+    return `#${id} not finished: ${error.message} (note_apply finish)`;
   }
-  return `no answer yet: call note_check_answer with prompt_id "${promptId}"`;
 }
 
-function tool(name, description, inputSchema, run, annotations) {
-  server.registerTool(name, { title: name, description, inputSchema, ...(annotations ? { annotations } : {}) }, async (args) => {
+const seen = new Map(); // note id → updatedAt already returned by a wait
+
+const numbered = (items) => items.map(noteLine).join("\n");
+const header = (n) => `angelo-notes/1 notes:${n}`;
+
+function noteText(it) {
+  const lines = [noteLine(it)];
+  if (it.figmaUrl) lines.push(`figma: ${it.figmaUrl}`);
+  lines.push(`note: ${it.note}`);
+  for (const t of it.thread) {
+    lines.push(`${t.from}${t.kind === "plan" ? " (plan)" : ""}: ${t.text}`);
+    for (const im of t.images || []) lines.push(`  image: ${im.path}${im.link ? ` ${im.link}` : ""}${im.caption ? ` "${im.caption}"` : ""}`);
+  }
+  for (const a of it.attachments || []) lines.push(`attachment ${a.n}: ${a.name} ${a.path}`);
+  if (it.mentions?.length) lines.push(`mentions: ${it.mentions.map((m) => `${m.kind} ${m.name}${m.id ? ` (${m.id})` : m.key ? ` (key ${m.key})` : ""}`).join(", ")}`);
+  return lines.join("\n");
+}
+
+server.registerTool(
+  "note_get",
+  {
+    title: "Angelo notes",
+    description:
+      "The designer's notes from the Angelo panel in Figma (handle them with the angelo-notes skill). No id: open notes (pending, working, question), one line each. id: that note in full (thread, targets, files, options). status: \"done\" or comma list instead of the open ones. comments: add the file's Figma comment threads. wait: seconds to hold for a new note or message when the watcher is not running (\"nothing yet\" → call again).",
+    inputSchema: {
+      id: z.any().optional(),
+      status: z.any().optional(),
+      comments: z.any().optional(),
+      wait: z.any().optional(),
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  async ({ id, status, comments, wait }) => {
     try {
-      return text(String(await run(args)));
+      if (id != null) {
+        const it = await api(`/notes/${id}`);
+        let out = noteText(it);
+        if (comments) {
+          if (!it.fileKey) throw new Error("the note has no file key: the designer pastes the file link once in the panel");
+          const threads = await api(`/comments/${it.fileKey}?open=1`, { timeout: 20000 });
+          out += `\ncomments:\n${JSON.stringify(threads, null, 1)}`;
+        }
+        return text(out);
+      }
+      if (wait != null) {
+        const ms = Math.max(1, Math.min(Number(wait) || 45, 280)) * 1000;
+        const items = await api("/notes/wait", { method: "POST", body: { timeout: ms, seen: Object.fromEntries(seen) }, timeout: ms + 10000 });
+        for (const it of items) seen.set(it.id, it.updatedAt);
+        return text(items.length ? `${header(items.length)}\n${numbered(items)}` : "nothing yet: call note_get again");
+      }
+      const items = await api(`/notes?status=${encodeURIComponent(typeof status === "string" && status ? status : "pending,working,question")}`);
+      return text(items.length ? `${header(items.length)}\n${numbered(items)}` : header(0));
     } catch (error) {
       return fail(String(error.message || error));
     }
-  });
-}
+  }
+);
 
-function registerNoteTools() {
-  const msg = (id, body) => api(`/notes/${id}/messages`, { method: "POST", body: { from: "claude", ...body } });
+const CARDS = z.array(z.object({
+  question: z.string(),
+  header: z.string().optional(),
+  multiSelect: z.boolean().optional(),
+  options: z.array(z.object({ label: z.string(), description: z.string().optional() })),
+})).min(1).max(4);
 
-  tool(
-    "note_wait",
-    "Wait for the next note, follow-up or message from the Angelo panel in Figma. Returns as soon as something arrives, or after timeout_sec with \"nothing yet\": call it again. While you wait the panel shows \"Claude ready\". Notes already waiting come back on the first call. Handle each with the angelo-notes skill.",
-    { timeout_sec: z.number().optional().describe("how long to wait (default 45, max 280)") },
-    async ({ timeout_sec }) => {
-      const timeout = Math.max(1, Math.min(Number(timeout_sec) || 45, 280)) * 1000;
-      watchingUntil = Date.now() + timeout + 90000;
-      const items = await api("/notes/wait", { method: "POST", body: { timeout, seen: Object.fromEntries(seen) }, timeout: timeout + 10000 });
-      watchingUntil = Date.now() + 90000;
-      for (const it of items) seen.set(it.id, it.updatedAt);
-      return items.length ? items.map(noteLine).join("\n") + "\n\nnote_claim, then note_show, for each." : "nothing yet: call note_wait again";
+// One op of a note_apply batch → one reply line.
+const OPS = {
+  async claim(id) {
+    const r = await api(`/notes/${id}/claim`, { method: "POST" });
+    return [`working → ${r.agent}`, r.readError ? `read failed: ${r.readError}` : r.read].filter(Boolean).join("\n");
+  },
+  async split(id, parts) {
+    const r = await api(`/notes/${id}/split`, { method: "POST", body: { parts } });
+    return r.helpers.length ? `${r.agent} + ${r.helpers.join(", ")}` : `no helper free, ${r.agent} does every part`;
+  },
+  async step(id, t) {
+    await api(`/notes/${id}/progress`, { method: "POST", body: { text: t } });
+    return "step shown";
+  },
+  async say(id, t, op) {
+    await api(`/notes/${id}/messages`, { method: "POST", body: { from: "claude", text: t, images: readImages(op.images) } });
+    return "said";
+  },
+  async rewrite(id, t) {
+    await api(`/notes/${id}/messages`, { method: "POST", body: { from: "claude", text: t, replaceLast: true } });
+    return "last reply replaced";
+  },
+  async plan(id, t) {
+    await api(`/notes/${id}/messages`, { method: "POST", body: { from: "claude", text: t, status: "question", kind: "plan" } });
+    return "plan shown, waiting for the designer";
+  },
+  async ask(id, a) {
+    if (typeof a === "string") {
+      await api(`/notes/${id}/messages`, { method: "POST", body: { from: "claude", text: a, status: "question" } });
+      return "waiting for the designer";
     }
-  );
-  tool(
-    "note_list",
-    "Notes by status (pending, working, question, done; comma-separated).",
-    { status: z.string().optional().describe('default "pending"') },
-    async ({ status }) => {
-      const items = await api(`/notes?status=${encodeURIComponent(status || "pending")}`);
-      return items.length ? items.map(noteLine).join("\n") : "(none)";
+    const card = await api("/permissions", { method: "POST", body: { kind: "question", title: "Claude has a question", questions: a.questions, noteId: String(id) } });
+    const ms = Math.max(1, Math.min(Number(a.wait) || 45, 280)) * 1000;
+    const p = await api(`/permissions/${card.id}?wait=${ms}`, { timeout: ms + 5000 }).catch(() => null);
+    if (p?.status === "answered") {
+      return p.decision === "skip"
+        ? "the designer skipped the questions: decide with the most sensible default and say which in the note"
+        : `answers: ${JSON.stringify(p.answers)}`;
     }
-  );
-  tool(
-    "note_show",
-    "Everything about a note: text, targets (layer ids), attachments, mentions, options, thread, file key, Figma URL.",
-    { id: noteId },
-    async ({ id }) => JSON.stringify(await api(`/notes/${id}`), null, 2)
-  );
-  tool("note_claim", "Mark a note as being worked on (the panel shows Working, steps reset).", { id: noteId }, async ({ id }) => {
-    const it = await api(`/notes/${id}`, { method: "PATCH", body: { status: "working" } });
-    return `#${id} working → ${it.agent}`;
-  });
-  tool(
-    "note_split",
-    "A note made of independent parts (distinct layers or screens, no shared node): reserve free helper agents for its parts. Returns the helpers you got (maybe fewer than asked, or none: then do every part yourself). Hand each helper its part as a background agent; you finish the note once all parts are back.",
-    { id: noteId, parts: z.number().describe("number of independent parts besides the one you keep (1-4)") },
-    async ({ id, parts }) => {
-      const r = await api(`/notes/${id}/split`, { method: "POST", body: { parts } });
-      return r.helpers.length ? `#${id}: ${r.agent} + ${r.helpers.join(", ")}` : `#${id}: no helper free, ${r.agent} does every part`;
-    }
-  );
-  tool(
-    "note_step",
-    "Show what you are doing now under Working in the panel. Short, in the designer's words.",
-    { id: noteId, text: z.string().describe('e.g. "Placing 5 of 12"') },
-    async ({ id, text: t }) => {
-      await api(`/notes/${id}/progress`, { method: "POST", body: { text: t } });
-      return "ok";
-    }
-  );
-  tool(
-    "note_finish",
-    "Reply and mark the note done. Markdown, very concise and direct: one short line, at most 2-3 terse \"- \" bullets only when needed, no explanations, [name](url) links. Optional pictures shown under the reply. focus: changed layer ids → the panel offers to select them and the first one is the after picture (no separate note_focus / note_snapshot needed).",
-    { id: noteId, text: z.string(), images: imagesArg, focus: z.array(z.string()).optional().describe("changed layer ids") },
-    async ({ id, text: t, images, focus }) => {
-      await finishNote(id, t, focus?.length ? focus : [], readImages(images));
-      return `#${id} done`;
-    }
-  );
-  tool(
-    "note_ask",
-    "Ask the designer an open question in the note and stop; the answer arrives later as a follow-up (note_wait).",
-    { id: noteId, text: z.string() },
-    async ({ id, text: t }) => {
-      await msg(id, { text: t, status: "question" });
-      return `#${id} waiting for the designer`;
-    }
-  );
-  tool(
-    "note_plan",
-    "Show a plan with Approve / Change buttons and stop; approval or changes arrive as a follow-up.",
-    { id: noteId, text: z.string().describe("the plan, numbered, in markdown") },
-    async ({ id, text: t }) => {
-      await msg(id, { text: t, status: "question", kind: "plan" });
-      return `#${id} plan shown`;
-    }
-  );
-  tool(
-    "note_say",
-    "Write in the note without changing its status, optionally with pictures.",
-    { id: noteId, text: z.string(), images: imagesArg },
-    async ({ id, text: t, images }) => {
-      await msg(id, { text: t, images: readImages(images) });
-      return "ok";
-    }
-  );
-  tool("note_rewrite", "Replace your last reply on the note.", { id: noteId, text: z.string() }, async ({ id, text: t }) => {
-    await msg(id, { text: t, replaceLast: true });
-    return "ok";
-  });
-  tool(
-    "note_ask_designer",
-    "Ask 1–4 multiple-choice questions as a card in the panel and wait for the answers (the designer can also write their own). Without an answer within wait_sec, returns a prompt_id for note_check_answer.",
-    {
-      id: noteId,
-      questions: z
-        .array(
-          z.object({
-            question: z.string(),
-            header: z.string().optional(),
-            multiSelect: z.boolean().optional(),
-            options: z.array(z.object({ label: z.string(), description: z.string().optional() })),
-          })
-        )
-        .min(1)
-        .max(4),
-      wait_sec: z.number().optional().describe("default 45"),
-    },
-    async ({ id, questions, wait_sec }) => {
-      const p = await api("/permissions", { method: "POST", body: { kind: "question", title: "Claude has a question", questions, noteId: String(id) } });
-      return waitAnswer(p.id, wait_sec);
-    }
-  );
-  tool(
-    "note_check_answer",
-    "Wait for the answer to a note_ask_designer card.",
-    { prompt_id: z.string(), wait_sec: z.number().optional() },
-    async ({ prompt_id, wait_sec }) => waitAnswer(prompt_id, wait_sec)
-  );
-  tool(
-    "note_snapshot",
-    "Store a before or after picture shown in the note: give a node id (exported by the plugin) or a PNG path.",
-    { id: noteId, kind: z.enum(["before", "after"]), node: z.string().optional().describe('node id, e.g. "1:234"'), png_path: z.string().optional() },
-    async ({ id, kind, node, png_path }) => {
-      let image;
-      if (node) image = (await rpc("export", { id: node, maxPx: 1600 })).data;
-      else if (png_path) image = readFileSync(png_path).toString("base64");
-      else throw new Error("node or png_path required");
-      await api(`/notes/${id}/snapshot`, { method: "POST", body: { kind, image } });
-      return `${kind} saved`;
-    }
-  );
-  tool(
-    "note_undo_patch",
-    "Add a revert patch behind the note's Undo button, newest first: { set:[{id, props}], remove:[ids], move:[{id, parent, index}], swap:[{id, componentKey|componentId}], bind:[{id, field, variableId|null}], variables:[{id, modeId, value}], text:[…] }. angelo_apply / local_figma_use / note_text with `note` already record theirs. replace:true drops what was there.",
-    { id: noteId, patch: z.record(z.any()), replace: z.boolean().optional() },
-    async ({ id, patch, replace }) => {
-      await api(`/notes/${id}/patch`, { method: "POST", body: { patch, replace: replace === true } });
-      return "undo saved";
-    }
-  );
-  tool(
-    "note_focus",
-    "Layers the panel offers to select (\"Select N layers\").",
-    { id: noteId, ids: z.array(z.string()) },
-    async ({ id, ids }) => {
-      await api(`/notes/${id}`, { method: "PATCH", body: { focus: ids } });
-      return "ok";
-    }
-  );
-  tool(
-    "note_comments",
-    "Figma comment threads of the note's file, open ones by default (needs a token, set in the panel).",
-    { id: noteId, all: z.boolean().optional().describe("include resolved threads") },
-    async ({ id, all }) => {
-      const it = await api(`/notes/${id}`);
-      if (!it.fileKey) throw new Error("the note has no file key: the designer pastes the file link once in the panel");
-      return JSON.stringify(await api(`/comments/${it.fileKey}${all ? "" : "?open=1"}`, { timeout: 20000 }), null, 2);
-    }
-  );
-  tool(
-    "note_fonts",
-    "Fonts installed on the designer's computer as Figma sees them (Angelo loads local fonts).",
-    { query: z.string().optional().describe('part of a family name, e.g. "Waldenburg"') },
-    async ({ query }) => {
-      const r = await rpc("fonts", { query: query || "" });
-      return r.fonts.length ? r.fonts.map((f) => `${f.family}: ${f.styles.join(", ")}`).join("\n") : "(no matching fonts)";
-    }
-  );
-  tool(
-    "note_text",
-    "Change text styling across layers: font family/style (closest weight kept when style is omitted), size, size delta, letter spacing, line height, per text range, filtered by match. With `note`, Undo is recorded.",
-    {
-      note: noteId.optional(),
-      ops: z.array(
-        z.object({
-          nodeIds: z.array(z.string()).optional().describe("text layers, or frames whose text layers all change"),
-          within: z.string().optional().describe("a frame, section or page id: every text layer inside"),
-          family: z.string().optional(),
-          style: z.string().optional(),
-          fontSize: z.number().optional(),
-          fontSizeDelta: z.number().optional(),
-          letterSpacing: z.object({ unit: z.enum(["PIXELS", "PERCENT"]), value: z.number() }).optional(),
-          lineHeight: z.object({ unit: z.enum(["PIXELS", "PERCENT", "AUTO"]), value: z.number().optional() }).optional(),
-          match: z.object({ family: z.string().optional(), style: z.string().optional(), minSize: z.number().optional(), maxSize: z.number().optional() }).optional(),
-        })
-      ),
-    },
-    async ({ note, ops }) => {
-      const r = await rpc("text", { ops, ...(note != null ? { note: String(note) } : {}) });
-      return [
-        `changed ${r.changedLayers} text layers (${r.changedRanges} ranges)${r.undo ? `; undo ${r.undo}` : ""}`,
-        ...(r.skipped || []).map((k) => `skipped ${k.name || k.id || k.op}: ${k.reason}`),
-      ].join("\n");
-    },
-    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
-  );
-  tool(
-    "note_offer_models",
-    "Tell the panel which models you can hand a note to (as a helper agent), with their real names, so the designer can pick one per note.",
-    { models: z.array(z.object({ id: z.string(), name: z.string() })) },
-    async ({ models }) => `${(await api("/models", { method: "POST", body: { models } })).count} models offered`
-  );
-  tool(
-    "note_offer_skills",
-    "Tell the panel which skills you have, so the designer can pick one per note.",
-    { skills: z.array(z.object({ name: z.string(), description: z.string().optional() })) },
-    async ({ skills }) => `${(await api("/skills", { method: "POST", body: { skills } })).count} skills offered`
-  );
-}
+    return "no answer yet: it is added to the note's thread when the designer answers (note_get)";
+  },
+  async finish(id, t, op) {
+    return finishNote(id, t, { images: op.images });
+  },
+};
 
-registerNoteTools();
+server.registerTool(
+  "note_apply",
+  {
+    title: "Angelo note actions",
+    description:
+      "Act on a note, ops run in order, a failing op stops the batch. " +
+      "{claim:true} starts it: reply = your agent name + the Angelo read of the note's first target (read it, then angelo_apply with note:id). " +
+      "{split:n} reserve n helper agents for independent parts · {step:\"text\"} show progress · {say:\"text\",images?:[paths]} · {rewrite:\"text\"} replace your last reply · " +
+      "{ask:\"text\"} open question, then stop · {ask:{questions:[1-4 choice questions {question,header?,multiSelect?,options:[{label,description?}]}],wait?:sec}} card, answers in the reply or later in the thread · " +
+      "{plan:\"text\"} numbered plan with Approve/Change, then stop · {finish:\"text\",images?:[paths]} reply + done (very concise markdown).",
+    inputSchema: { id: z.any(), ops: z.array(z.record(z.any())) },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  async ({ id, ops }) => {
+    if (id == null || !Array.isArray(ops) || !ops.length) return fail("`id` and a non-empty `ops` list required.");
+    const out = [];
+    for (const [i, op] of ops.entries()) {
+      const name = Object.keys(OPS).find((k) => op?.[k] !== undefined);
+      try {
+        if (!name) throw new Error("unknown op (claim, split, step, say, rewrite, ask, plan, finish)");
+        if (name === "ask" && typeof op.ask === "object" && !CARDS.safeParse(op.ask.questions).success) {
+          throw new Error("ask: questions must be 1-4 {question, options:[{label}]}");
+        }
+        out.push(`#${id} ${name}: ${await OPS[name](id, op[name], op)}`);
+      } catch (error) {
+        out.push(`#${id} op ${i + 1}${name ? ` (${name})` : ""} failed: ${String(error.message || error)}`);
+        return { content: [{ type: "text", text: out.join("\n") }], isError: true };
+      }
+    }
+    return text(out.join("\n"));
+  }
+);
 
 await server.connect(new StdioServerTransport());
 

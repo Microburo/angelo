@@ -5,7 +5,7 @@
 // Detached and polled: on a big frame with Figma in the background it outlasts the 30 s of one exec.
 const ADAPT_KEY = "web-adapt";
 const ADAPT_MAX_MS = 15 * 60 * 1000;
-export async function adaptToFile(rpc, root, { grid = true } = {}) {
+export async function adaptToFile(rpc, root, { grid = true, exactText = false } = {}) {
   await rpc(`figma.root.setPluginData(${JSON.stringify(ADAPT_KEY)}, "");
 const save = (o) => figma.root.setPluginData(${JSON.stringify(ADAPT_KEY)}, JSON.stringify(o));
 (async () => {
@@ -13,7 +13,7 @@ const save = (o) => figma.root.setPluginData(${JSON.stringify(ADAPT_KEY)}, JSON.
     const node = await H.byId(${JSON.stringify(root)});
     const brand = await H.brand(new Set([node.id]));
     if (!brand.ruled) return save({ skipped: true });
-    save(await H.adapt(node, { grid: ${grid} }));
+    save(await H.adapt(node, { grid: ${grid}, exactText: ${exactText} }));
   } catch (e) { save({ error: String(e && e.message) }); }
 })();
 return 1`);

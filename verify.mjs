@@ -234,6 +234,9 @@ function attach(socket) {
       });
     }
 
+    if (frame.method === "export") return reply({ ...ctx, data: PNG_1PX });
+    if (frame.method === "fonts") return reply({ ...ctx, fonts: [{ family: "Inter", styles: ["Regular", "Bold"] }] });
+
     reply({ ...ctx, method: frame.method });
   });
 }
@@ -340,13 +343,18 @@ check("7b. blank `code` → isError", blank.isError === true);
 const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
 check(
-  "8. five angelo tools + 21 note tools exposed",
-  names.join(",") ===
-    "angelo_apply,angelo_expand,angelo_read,angelo_status,local_figma_use," +
-      "note_ask,note_ask_designer,note_check_answer,note_claim,note_comments,note_finish,note_focus,note_fonts," +
-      "note_list,note_offer_models,note_offer_skills,note_plan,note_rewrite,note_say,note_show,note_snapshot," +
-      "note_split,note_step,note_text,note_undo_patch,note_wait",
+  "8. five angelo tools + 2 note tools exposed",
+  names.join(",") === "angelo_apply,angelo_expand,angelo_read,angelo_status,local_figma_use,note_apply,note_get",
   names.join(",")
+);
+const noteSize = JSON.stringify(tools.filter((t) => t.name.startsWith("note_"))).length;
+check("8a. the note tools stay within 3,860 chars of tools/list", noteSize <= 3860, `${noteSize} chars`);
+check(
+  "8c. focus is gone from the change tools, finish stays",
+  ["angelo_apply", "local_figma_use"].every((n) => {
+    const props = tools.find((t) => t.name === n)?.inputSchema?.properties || {};
+    return !("focus" in props) && "finish" in props && "note" in props;
+  })
 );
 const a = tools.find((t) => t.name === "local_figma_use")?.annotations;
 check(
@@ -435,8 +443,8 @@ if (reconnected) {
   const created = await post("/notes", { note: "Make it blue", nodes: [{ id: "1:2", name: "Card", type: "FRAME" }], fileKey: "k1" });
   await wait(150);
   check("15b. created note pushed to the panel", lastNotes()?.items.some((i) => i.id === created.id && i.note === "Make it blue"));
-  const waited = await client.callTool({ name: "note_wait", arguments: { timeout_sec: 2 } });
-  check("15c. note_wait returns the waiting note", waited.content[0].text.includes(`#${created.id}`), waited.content[0].text.split("\n")[0]);
+  const waited = await client.callTool({ name: "note_get", arguments: { wait: 2 } });
+  check("15c. note_get wait returns the waiting note", waited.content[0].text.includes(`#${created.id}`), waited.content[0].text.split("\n")[0]);
   plugin2.send(JSON.stringify({ type: "note-reply", id: created.id, text: "and bigger" }));
   await wait(150);
   const replied = lastNotes()?.items.find((i) => i.id === created.id);
@@ -504,9 +512,9 @@ if (reconnected) {
   const bash = { tool_name: "Bash", tool_input: { command: "ls", description: "List files" } };
   const idle = await runHook("permission-hook.mjs", bash);
   check("15i. hook leaves the terminal asking while no note is in Working", idle.out === null, `${idle.ms} ms`);
-  await fetch(`${B}/notes/${created.id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: '{"status":"working"}' });
-  const safe = await runHook("permission-hook.mjs", { tool_name: "mcp__angelo__note_step", tool_input: {} });
-  check("15j. angelo note tools allowed without asking", safe.out?.hookSpecificOutput?.decision?.behavior === "allow");
+  await post(`/notes/${created.id}/claim`, {});
+  const safe = await Promise.all(["note_get", "note_apply", "angelo_read"].map((n) => runHook("permission-hook.mjs", { tool_name: `mcp__angelo__${n}`, tool_input: {} })));
+  check("15j. note_get, note_apply and the read tools allowed without asking", safe.every((r) => r.out?.hookSpecificOutput?.decision?.behavior === "allow"));
   answerNext("permission", { decision: "once" });
   const once = await runHook("permission-hook.mjs", bash);
   check("15k. permission answered in the panel allows the tool", once.out?.hookSpecificOutput?.decision?.behavior === "allow", `${once.ms} ms`);
@@ -523,8 +531,11 @@ if (reconnected) {
   // ── 17. multi-agent: one Figma call at a time, notes spread over main and four helpers
   const rpcCall = (params) =>
     fetch(B + "/rpc", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method: "exec", params }) }).then((r) => r.json());
-  const patch = (id, body) =>
-    fetch(`${B}/notes/${id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  // status changes go through the routes the tools use: claim (Working), a Claude message (done)
+  const patch = (id, { status }) =>
+    status === "working"
+      ? fetch(`${B}/notes/${id}/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
+      : fetch(`${B}/notes/${id}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "claude", text: "ok", status }) });
   maxInFlight = 0;
   const t0 = Date.now();
   const runs = await Promise.all(["Berta", "Rosa", "Nora"].map((agent) => rpcCall({ code: "slow", agent })));
@@ -552,7 +563,7 @@ if (reconnected) {
   check("17i. a freed agent takes the waiting note", sixth.agent === claims[1].agent, sixth.agent);
   await patch(six[2].id, { status: "done" });
   await patch(six[3].id, { status: "done" });
-  const split = await client.callTool({ name: "note_split", arguments: { id: six[0].id, parts: 3 } });
+  const split = await client.callTool({ name: "note_apply", arguments: { id: six[0].id, ops: [{ split: 3 }] } });
   check("17j. a split note gets the free helpers only", /\+ \w+, \w+$/.test(split.content[0].text) && !split.content[0].text.includes(claims[4].agent + ","), split.content[0].text);
   for (const n of six) await patch(n.id, { status: "done" });
   const b1 = await post("/notes", { note: "batch a", batchId: "b9", nodes: [], fileKey: "k1" });
@@ -569,6 +580,179 @@ if (reconnected) {
   await wait(150);
   const q = lastNotes().items.find((i) => i.id === quick.id);
   check("17l. finish on a change call marks the note done", q?.status === "done" && /done/.test(one.content[0].text), `${q?.status} · ${one.content[0].text.split("\n")[0]}`);
+
+  // ── 15n–15q. one wait for notes and permissions, notes writes deduplicated by rid, claim in one call, storage migration
+  const get = (path) => fetch(B + path).then((r) => r.json());
+  const card = [{ id: "1:2", name: "Card", type: "FRAME" }];
+  const perm2 = await post("/permissions", { kind: "plan", plan: "2. Green", noteId: quick.id });
+  const heldNotes = post("/notes/wait", { timeout: 4000, seen: {} });
+  const heldPerm = fetch(`${B}/permissions/${perm2.id}?wait=4000`).then((r) => r.json());
+  await wait(250);
+  const listening = (await get("/notes/health")).claude;
+  const t1 = Date.now();
+  const woke = await post("/notes", { note: "wakes the wait", nodes: card, fileKey: "k1" });
+  plugin2.send(JSON.stringify({ type: "perm-answer", id: perm2.id, decision: "approve" }));
+  const [gotNotes, gotPerm] = await Promise.all([heldNotes, heldPerm]);
+  check(
+    "15n. one held wait serves notes and permissions, and counts as Claude listening",
+    listening === true && gotNotes.some((i) => i.id === woke.id) && gotPerm.status === "answered" && Date.now() - t1 < 3000,
+    `listening ${listening}, ${gotNotes.length} note(s), perm ${gotPerm.status}, ${Date.now() - t1} ms`
+  );
+
+  const rid = "verify-rid-" + Date.now();
+  const sendRid = (path, body) =>
+    fetch(B + path, { method: "POST", headers: { "content-type": "application/json", "x-angelo-rid": rid }, body: JSON.stringify(body) }).then((r) => r.json());
+  const dupBody = { note: "created once", nodes: card, fileKey: "k1" };
+  const [d1, d2] = await Promise.all([sendRid("/notes", dupBody), sendRid("/notes", dupBody)]);
+  const d3 = await sendRid("/notes", dupBody);
+  const copies = (await get("/notes?status=pending")).filter((i) => i.note === "created once");
+  check(
+    "15o. notes write replayed with the same rid runs once (concurrent and later duplicates get replay:true)",
+    copies.length === 1 && d1.id === d2.id && d2.id === d3.id && [d1, d2].filter((d) => d.replay).length === 1 && d3.replay === true,
+    `${copies.length} note(s), replay ${[d1, d2, d3].map((d) => Boolean(d.replay)).join()}`
+  );
+
+  const fresh = await post("/notes", { note: "claim me", nodes: card, fileKey: "k1" });
+  const claimed = await post(`/notes/${fresh.id}/claim`, {});
+  const after = await get(`/notes/${fresh.id}`);
+  check(
+    "15p. claim returns the agent and the Angelo read in one call, and stores the before snapshot",
+    Boolean(claimed.agent) && /^angelo\/1 /.test(claimed.read || "") && after.status === "working" && after.agent === claimed.agent && after.hasBefore === true,
+    `${claimed.agent} · ${String(claimed.read).slice(0, 24)} · hasBefore ${after.hasBefore}`
+  );
+  const again = await post(`/notes/${fresh.id}/claim`, {});
+  check("15p'. a note already Working is not read again", Boolean(again.agent) && again.read === null, JSON.stringify(again).slice(0, 80));
+
+  // storage: a notes.json from before one file per note is split on first boot, dropped fields go with it
+  const OLD_DATA = mkdtempSync(join(tmpdir(), "angelo-migrate-"));
+  const stamp = new Date().toISOString();
+  writeFileSync(
+    join(OLD_DATA, "notes.json"),
+    JSON.stringify({
+      seq: 9,
+      skills: [{ name: "figma-use", description: "x" }],
+      models: [],
+      items: [
+        {
+          id: "7", note: "old note", status: "pending", scope: "selection", fileKey: "k1", createdAt: stamp, updatedAt: stamp,
+          thread: [], attachments: [], mentions: [],
+          nodes: [{ id: "1:2", name: "Card", type: "FRAME", hasImage: true, image: "x" }],
+          references: { count: 2 }, intent: "restyle", imageFile: "7-sel.png",
+        },
+      ],
+    })
+  );
+  const mig = spawn(process.execPath, [join(here, "bridge/src/server.mjs")], { env: { ...env, ANGELO_PORT: "3079", ANGELO_DATA: OLD_DATA, ANGELO_LOG: join(OLD_DATA, "bridge.log") }, stdio: "ignore" });
+  const migUp = async () => {
+    for (let i = 0; i < 40; i++) {
+      const r = await fetch("http://127.0.0.1:3079/notes/7").then((x) => x.json()).catch(() => null);
+      if (r) return r;
+      await wait(100);
+    }
+    return null;
+  };
+  const migrated = await migUp();
+  const stored = (() => {
+    try {
+      return JSON.parse(readFileSync(join(OLD_DATA, "notes", "7.json"), "utf8"));
+    } catch {
+      return null;
+    }
+  })();
+  const metaFile = (() => {
+    try {
+      return JSON.parse(readFileSync(join(OLD_DATA, "meta.json"), "utf8"));
+    } catch {
+      return null;
+    }
+  })();
+  mig.kill();
+  check(
+    "15q. notes.json migrated to one file per note + meta.json, kept as notes.json.bak, dropped fields gone",
+    migrated?.note === "old note" && stored?.id === "7" && !("references" in stored) && !("intent" in stored) && !("imageFile" in stored) &&
+      !stored.nodes.some((n) => "image" in n || "hasImage" in n) && metaFile?.seq === 9 && metaFile.skills.length === 1 &&
+      existsSync(join(OLD_DATA, "notes.json.bak")) && !existsSync(join(OLD_DATA, "notes.json")),
+    `note ${migrated?.note} · seq ${metaFile?.seq}`
+  );
+
+  // the watcher, on the same routes: one JSON line per pending note, its read in a file, offers published
+  const watched = await post("/notes", { note: "watch me", nodes: card, fileKey: "k1" });
+  const watcher = spawn(process.execPath, [join(here, "bridge/src/watch.mjs")], { env, stdio: ["ignore", "pipe", "ignore"] });
+  const wlines = [];
+  watcher.stdout.on("data", (c) => String(c).split("\n").filter(Boolean).forEach((l) => wlines.push(JSON.parse(l))));
+  for (let i = 0; i < 50 && !wlines.some((l) => l.note?.startsWith(`#${watched.id} `)); i++) await wait(100);
+  watcher.kill();
+  const line = wlines.find((l) => l.note?.startsWith(`#${watched.id} `));
+  check(
+    "15r. watcher claims through the bridge: one line with the agent and the read file",
+    /→ \w+: watch me/.test(line?.note || "") && existsSync(line?.read || "") && /^angelo\/1 /.test(readFileSync(line.read, "utf8")) && (await get(`/notes/${watched.id}`)).hasBefore === true && (await get("/models")).length > 0,
+    line?.note?.slice(0, 50)
+  );
+
+  // ── 15s–15z. the two note tools: note_get and note_apply
+  for (const w of await get("/notes?status=working")) await patch(w.id, { status: "done" });
+  const tool = async (name, args) => (await client.callTool({ name, arguments: args })).content[0].text;
+  const toolErr = async (name, args) => {
+    const r = await client.callTool({ name, arguments: args });
+    return { isError: r.isError === true, text: r.content[0].text };
+  };
+  const nn = await post("/notes", { note: "Round the corners", nodes: [{ id: "9:9", name: "Hero", type: "FRAME" }], fileKey: "k1" });
+  const listed = await tool("note_get", {});
+  const one1 = await tool("note_get", { id: nn.id });
+  check(
+    "15s. note_get: list = header + one line per open note, id = the note in full",
+    /^angelo-notes\/1 notes:\d+\n/.test(listed) && listed.includes(`#${nn.id} [pending]`) && one1.includes("note: Round the corners") && one1.includes("Hero (9:9)"),
+    listed.split("\n")[0]
+  );
+  const cl = await tool("note_apply", { id: nn.id, ops: [{ claim: true }, { step: "Reading the hero" }] });
+  const afterClaim = await get(`/notes/${nn.id}`);
+  check(
+    "15t. note_apply claim: agent name and the Angelo read of the target in one reply, before snapshot taken",
+    /working → \w+/.test(cl) && cl.includes("angelo/1 ") && cl.includes("scope:9:9") && afterClaim.hasBefore === true && afterClaim.progress?.at(-1)?.text === "Reading the hero",
+    cl.split("\n")[0]
+  );
+  const stop = await toolErr("note_apply", { id: nn.id, ops: [{ say: "first" }, { nonsense: 1 }, { say: "never" }] });
+  const thread = (await get(`/notes/${nn.id}`)).thread.map((t) => t.text);
+  check(
+    "15u. a failing op stops the batch and names the op",
+    stop.isError && /op 2 failed/.test(stop.text) && thread.includes("first") && !thread.includes("never"),
+    stop.text.split("\n").at(-1)
+  );
+  await tool("note_apply", { id: nn.id, ops: [{ plan: "1. Round" }] });
+  const planned = await get(`/notes/${nn.id}`);
+  await tool("note_apply", { id: nn.id, ops: [{ ask: "Which radius?" }] });
+  check(
+    "15v. plan and ask put the note in question, the plan is marked",
+    planned.status === "question" && planned.thread.at(-1).kind === "plan" && (await get(`/notes/${nn.id}`)).status === "question"
+  );
+  answerNext("question", { decision: "answer", answers: { "Which radius?": "8" } });
+  const cardOp = { ask: { wait: 5, questions: [{ question: "Which radius?", options: [{ label: "8" }, { label: "16" }] }] } };
+  const inTime = await tool("note_apply", { id: nn.id, ops: [cardOp] });
+  check("15w. a card answered within wait puts the answers in the reply", /answers: .*"8"/.test(inTime), inTime);
+  const lateText = await tool("note_apply", { id: nn.id, ops: [{ ask: { ...cardOp.ask, wait: 1 } }] });
+  const pending = lastNotes().perms.find((x) => x.kind === "question" && x.status === "pending");
+  plugin2.send(JSON.stringify({ type: "perm-answer", id: pending?.id, decision: "answer", answers: { "Which radius?": "16" } }));
+  await wait(300);
+  const lateThread = (await get(`/notes/${nn.id}`)).thread.at(-1);
+  check(
+    "15x. a card not answered in time says so, the late answer is appended to the thread",
+    /no answer yet/.test(lateText) && lateThread.from === "user" && /Answer to your questions/.test(lateThread.text) && lateThread.text.includes("16"),
+    lateText
+  );
+  await tool("angelo_apply", { ops: [{ op: "set", id: "1:2", props: "op:0.5" }], note: nn.id });
+  const fin = await tool("note_apply", { id: nn.id, ops: [{ finish: "Corners rounded." }] });
+  await wait(300);
+  const finished = await get(`/notes/${nn.id}`);
+  check(
+    "15y. finish: done, focus = the layers in the revert patch, after snapshot taken",
+    /finish: #\d+ done/.test(fin) && finished.status === "done" && finished.focus?.join() === "1:2" && finished.hasAfter === true,
+    `${finished.status} focus ${finished.focus}`
+  );
+  const bare = await post("/notes", { note: "no writes", nodes: [{ id: "9:9", name: "Hero", type: "FRAME" }], fileKey: "k1" });
+  await tool("note_apply", { id: bare.id, ops: [{ claim: true }, { finish: "Nothing to change." }] });
+  check("15y'. finish without a revert patch falls back to the note's targets", (await get(`/notes/${bare.id}`)).focus?.join() === "9:9");
+  const fonts = await tool("angelo_status", { fonts: "Int" });
+  check("15z. angelo_status fonts lists installed families and styles", fonts === "Inter: Regular, Bold", fonts);
 }
 
 // ── 12. grammar: the pure core (lex / parse / emit / validate)
@@ -602,6 +786,9 @@ if (!grammar) {
   const clean = validate(doc);
   check("12b. validator silent on a valid document", clean.length === 0, clean.map((p) => p.message).join(" | "));
   check("12c. nodes read", nodesOf(doc).length === 2, String(nodesOf(doc).length));
+  const auto = validate(parse(MIN.replace("fill:#FFF", "lh:auto ls:2% fill:#FFF")));
+  const badLs = validate(parse(MIN.replace("fill:#FFF", "ls:auto fill:#FFF")));
+  check("12c'. lh:auto is valid (auto line height), ls:auto is not", auto.length === 0 && badLs.length > 0, `${auto.map((p) => p.message).join("|")} / ${badLs.length}`);
 
   const font = nodesOf(doc)[1].tokens.filter((t) => t.key === "font")[0];
   check("12d. greedy value kept whole", font?.value === "TWK Everett Regular 12", font?.value);
@@ -803,7 +990,7 @@ if (!grammar) {
   );
 }
 
-// ── 17. a call never runs twice, never on top of another, and survives a socket blip
+// ── 18. a call never runs twice, never on top of another, and survives a socket blip
 if (reconnected) {
   const B = `http://127.0.0.1:${PORT}`;
   const rpc = (body, signal) =>
@@ -815,9 +1002,9 @@ if (reconnected) {
     rpc({ method: "exec", rid: "verify-rid-1", params: { code: "rid-once" } }),
     rpc({ method: "exec", rid: "verify-rid-1", params: { code: "rid-once" } }),
   ]);
-  check("17a. a call sent twice with its rid runs once, both callers answered", count("rid-once") === 1 && r1.status === 200 && r2.status === 200 && JSON.stringify(r1.result) === JSON.stringify(r2.result), `runs ${count("rid-once")}`);
+  check("18a. a call sent twice with its rid runs once, both callers answered", count("rid-once") === 1 && r1.status === 200 && r2.status === 200 && JSON.stringify(r1.result) === JSON.stringify(r2.result), `runs ${count("rid-once")}`);
   const r3 = await rpc({ method: "exec", rid: "verify-rid-1", params: { code: "rid-once" } });
-  check("17b. a later resend gets the stored outcome, no new run", r3.replay === true && count("rid-once") === 1);
+  check("18b. a later resend gets the stored outcome, no new run", r3.replay === true && count("rid-once") === 1);
 
   const holder = rpc({ method: "exec", params: { code: "slow" } });
   const hangUp = new AbortController();
@@ -827,15 +1014,15 @@ if (reconnected) {
   await holder;
   await goneCall;
   await wait(400);
-  check("17c. a caller that hangs up while queued never has its call run", count("gone-call") === 0);
+  check("18c. a caller that hangs up while queued never has its call run", count("gone-call") === 0);
 
   const t0 = Date.now();
   let lateAt = 0;
   const late = rpc({ method: "exec", params: { code: "late" } }).then((r) => ((lateAt = Date.now()), r));
   await wait(100);
   const [lr, nr] = await Promise.all([late, rpc({ method: "exec", params: { code: "after-late" } })]);
-  check("17d. a call past its timeout is reported at once as maybe still running", lr.status === 502 && /may still be running/.test(lr.error) && lateAt - t0 < 2300, `${lr.status} ${lr.error} after ${lateAt - t0} ms`);
-  check("17e. the next call waits until Figma answered the late one", nr.status === 200 && afterLateAt >= lateAnsweredAt && lateAnsweredAt > 0, `next at +${afterLateAt - lateAnsweredAt} ms`);
+  check("18d. a call past its timeout is reported at once as maybe still running", lr.status === 502 && /may still be running/.test(lr.error) && lateAt - t0 < 2300, `${lr.status} ${lr.error} after ${lateAt - t0} ms`);
+  check("18e. the next call waits until Figma answered the late one", nr.status === 200 && afterLateAt >= lateAnsweredAt && lateAnsweredAt > 0, `next at +${afterLateAt - lateAnsweredAt} ms`);
 
   // the socket drops mid-call: the same panel back answers what it held; a reloaded one cannot
   const dropAndReturn = (instance, answer) => async (frame) => {
@@ -853,11 +1040,11 @@ if (reconnected) {
   await wait(100);
   onDrop = dropAndReturn("verify-A", true);
   const held = await rpc({ method: "exec", params: { code: "drop-answer" } });
-  check("17f. an answer held across a socket drop reaches the caller", held.status === 200 && held.result?.value === "held", JSON.stringify(held).slice(0, 120));
+  check("18f. an answer held across a socket drop reaches the caller", held.status === 200 && held.result?.value === "held", JSON.stringify(held).slice(0, 120));
   onDrop = dropAndReturn("verify-B", false);
   const t1 = Date.now();
   const lost = await rpc({ method: "exec", params: { code: "drop-answer" } });
-  check("17g. a reloaded panel fails the old calls at once, not at their timeout", lost.status === 502 && /reloaded/.test(lost.error) && Date.now() - t1 < 1400, `${lost.status} ${lost.error} after ${Date.now() - t1} ms`);
+  check("18g. a reloaded panel fails the old calls at once, not at their timeout", lost.status === 502 && /reloaded/.test(lost.error) && Date.now() - t1 < 1400, `${lost.status} ${lost.error} after ${Date.now() - t1} ms`);
 
   const { request: httpRequest } = await import("node:http");
   const hostStatus = await new Promise((res) => {
@@ -868,7 +1055,7 @@ if (reconnected) {
     q.on("error", () => res(0));
     q.end();
   });
-  check("17h. a request naming another host (DNS rebinding) refused 403", hostStatus === 403, String(hostStatus));
+  check("18h. a request naming another host (DNS rebinding) refused 403", hostStatus === 403, String(hostStatus));
 }
 
 // ── 16. hub: hello handshake, link state, heartbeat, log, stale bridge replaced

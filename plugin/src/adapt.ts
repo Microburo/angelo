@@ -51,7 +51,9 @@ const colorOfStyle = (s: PaintStyle): ColorToken | null => {
   const p = s.paints.length === 1 ? s.paints[0] : null;
   return p && p.type === "SOLID" ? { id: s.id, kind: "style", name: s.name, ...p.color, opacity: p.opacity ?? 1 } : null;
 };
-const textOfStyle = (s: TextStyle): TextToken => ({ id: s.id, name: s.name, family: s.fontName.family, style: s.fontName.style, size: s.fontSize });
+// line height in px, null = auto
+const lhPx = (lh: LineHeight, size: number): number | null => (lh.unit === "PIXELS" ? lh.value : lh.unit === "PERCENT" ? (lh.value * size) / 100 : null);
+const textOfStyle = (s: TextStyle): TextToken => ({ id: s.id, name: s.name, family: s.fontName.family, style: s.fontName.style, size: s.fontSize, lh: lhPx(s.lineHeight, s.fontSize) });
 
 // A page parsed from a site earlier is that site's look, not the file's rules (the web build tags what it creates)
 const builtFromWeb = (n: any): boolean => n.type !== "PAGE" && (!!n.getPluginData("w") || !!n.children?.[0]?.getPluginData("w"));
@@ -252,11 +254,13 @@ const localMains = async (root: any): Promise<any[]> => {
 };
 
 // await H.adapt(node, { dry: true }) reports · H.adapt(node) applies · no node = the selection · { grid: false } leaves the frame's grid and width
-export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean }): Promise<AdaptReply> => {
+// · { exactText: true } binds a text only to a style it already is (a faithful site build keeps the site's metrics)
+export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean; exactText?: boolean }): Promise<AdaptReply> => {
   const t0 = Date.now();
   const root = target ?? (figma.currentPage.selection.length === 1 ? figma.currentPage.selection[0] : null);
   if (!root) throw new Error("H.adapt: pass a node or select one frame");
   const dry = !!opts?.dry;
+  const exact = { exact: !!opts?.exactText };
   const brand = await readBrand(new Set([root.id]));
   const colorMap = new Map<string, number>(), textMap = new Map<string, number>();
   const tally = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) || 0) + 1);
@@ -288,10 +292,10 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
       const texts: TextNode[] = scope.type === "TEXT" ? [scope] : scope.findAllWithCriteria ? scope.findAllWithCriteria({ types: ["TEXT"] }) : [];
       for (const n of texts) {
         await breathe();
-        for (const seg of n.getStyledTextSegments(["fontName", "fontSize", "textStyleId"])) {
+        for (const seg of n.getStyledTextSegments(["fontName", "fontSize", "textStyleId", "lineHeight"])) {
           want(seg.fontName);
           if (seg.textStyleId) continue;
-          const m = nearestText({ family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize }, brand.texts);
+          const m = nearestText({ family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize, lh: lhPx(seg.lineHeight, seg.fontSize) }, brand.texts, exact);
           if (m && !m.far) want({ family: m.token.family, style: m.token.style });
         }
       }
@@ -346,17 +350,23 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
     }
     if (dry) return;
     if (styleId) await n[setStyle](styleId);
-    else if (changed) n[field] = next;
+    else if (changed) {
+      n[field] = next;
+      // a paint bound to an opaque variable takes the variable's alpha: a translucent fill (overlay on an
+      // image, 10 % button tint) turned opaque and hid what it covers; set again, the opacity holds
+      const set = n[field] as Paint[];
+      if (set.some((p, i) => Math.abs((p.opacity ?? 1) - (next[i].opacity ?? 1)) > 0.005)) n[field] = set.map((p, i) => ({ ...p, opacity: next[i].opacity ?? 1 }));
+    }
   };
 
   const adaptText = async (n: TextNode, bg: Backdrop): Promise<void> => {
-    const segs = n.getStyledTextSegments(["fontName", "fontSize", "textStyleId", "fills", "fillStyleId"]);
+    const segs = n.getStyledTextSegments(["fontName", "fontSize", "textStyleId", "fills", "fillStyleId", "lineHeight"]);
     for (const seg of segs) {
       // In an instance a run inherits the style of its adapted main and keeps its own size: styled, yet off the style.
       const held = seg.textStyleId ? brand.texts.find((t) => t.id === seg.textStyleId) : undefined;
       const offStyle = !!held && (Math.abs(held.size - seg.fontSize) > 0.01 || held.family !== seg.fontName.family || held.style !== seg.fontName.style);
-      const m = !seg.textStyleId || offStyle ? nearestText({ family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize }, brand.texts) : null;
-      if (m?.far) far.add(`${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} → ${m.token.name} (${m.dist.toFixed(2)}, kept)`);
+      const m = !seg.textStyleId || offStyle ? nearestText({ family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize, lh: lhPx(seg.lineHeight, seg.fontSize) }, brand.texts, exact) : null;
+      if (m?.far && !exact.exact) far.add(`${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} → ${m.token.name} (${m.dist.toFixed(2)}, kept)`);
       if (m && !m.far) {
         tally(textMap, `${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} → ${m.token.name}`);
         const to = { family: m.token.family, style: m.token.style };
@@ -386,7 +396,13 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
       if (dry) continue;
       if (!(await load(seg.fontName))) continue;
       if (asStyle) await n.setRangeFillStyleIdAsync(seg.start, seg.end, c.token.id!);
-      else n.setRangeFills(seg.start, seg.end, [paintOf(p, c.token, await variableOf(c.token))]);
+      else {
+        const paint = paintOf(p, c.token, await variableOf(c.token));
+        n.setRangeFills(seg.start, seg.end, [paint]);
+        // (same as a fill: the variable's alpha replaces the run's opacity on the first set)
+        const got = (n.getRangeFills(seg.start, seg.end) as Paint[])[0];
+        if (got && Math.abs((got.opacity ?? 1) - (paint.opacity ?? 1)) > 0.005) n.setRangeFills(seg.start, seg.end, [{ ...got, opacity: paint.opacity ?? 1 }]);
+      }
     }
   };
 

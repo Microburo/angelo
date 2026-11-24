@@ -752,10 +752,14 @@ const addProps = (m, spec) => {
       const c = n.children[kidAt(n, i)];
       if (!c) return;
       const propOf = (base, type, value) => {
+        const defs = owner.componentPropertyDefinitions;
+        // a swap property of the set shows its default drawing on every layer bound to it: a variant
+        // drawing another icon there (previous / next arrow) takes a property of its own
+        const other = (name) => Object.keys(defs).some((d) => d.split("#")[0] === name && defs[d].type === type && type === "INSTANCE_SWAP" && defs[d].defaultValue !== value);
         let name = base;
-        for (let j = 2; used.has(name); j++) name = base + " " + j;
+        for (let j = 2; used.has(name) || other(name); j++) name = base + " " + j;
         used.add(name);
-        return Object.keys(owner.componentPropertyDefinitions).find((d) => d.split("#")[0] === name && owner.componentPropertyDefinitions[d].type === type) || owner.addComponentProperty(name, type, value);
+        return Object.keys(defs).find((d) => d.split("#")[0] === name && defs[d].type === type) || owner.addComponentProperty(name, type, value);
       };
       const label = k.prop || k.name || c.name;
       // an icon's layer, as in the kit: "Left icon" swaps the drawing, "Show left icon" shows it
@@ -865,12 +869,14 @@ if (fresh) {
   // the height hugs the flow: a section a few px taller than on the page pushes the footer down
   // instead of being cut off at the page's height (moma: footer clipped 109 px short)
   // (a root with no auto layout, all children absolute, keeps its captured height)
-  root.resize(W, HGT);
+  // the page grows block by block as nodes are revealed (hidden ones do not count for HUG):
+  // it starts one screen high, the full page height is set as its minimum after the last lot
+  const START = Math.min(HGT, 900);
+  root.resize(W, root.layoutMode !== "NONE" ? START : HGT);
   if (root.layoutMode !== "NONE") {
     root.layoutSizingHorizontal = "FIXED";
     root.layoutSizingVertical = "HUG";
-    // (never shorter than the page: its background fills the viewport under a short body)
-    root.minHeight = HGT;
+    root.minHeight = START;
   }
   ST.map[OPS[0].u] = root.id;
 }
@@ -1186,6 +1192,11 @@ return out;`);
     if (batch.length) await put();
   }
   rootId = ST.root;
+  // (never shorter than the page: its background fills the viewport under a short body)
+  await rpc(`
+const root = await H.byId(${JSON.stringify(ST.root)});
+if (root && root.layoutMode !== "NONE") root.minHeight = ${height};
+`);
   cfId = ST.cf;
   slotIds = ST.slots;
   for (const s of srcs) if (!sent.has(s.id)) later.push(s.id);

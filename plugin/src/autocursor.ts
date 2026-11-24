@@ -1,6 +1,6 @@
 // Automatic agent cursor: any write (exec or apply) shows the cursor and the
 // gradient ring on the nodes it touches, without code in the script.
-// - created lazily on the first change: a read-only job shows nothing
+// - created lazily on the first change or the first node a script fetches by id
 // - apply knows its targets: visit(node) glides there before the change lands
 // - exec listens to nodechange; reflow-only changes (a hug parent resizing, a fill
 //   child following) are ignored unless nothing else changed
@@ -8,7 +8,7 @@
 // Changes are delivered when the script yields, in batches ~100 ms later; a fully
 // synchronous script only shows the closing pass.
 
-import { Cursor, makeCursor, pause } from "./cursor";
+import { Cursor, makeCursor, pause, throttled } from "./cursor";
 
 // Few nodes → precise (glide + dwell on each) · beyond PRECISE_MAX → bulk (quick hops, ring follows)
 const PRECISE_MAX = 12;
@@ -17,8 +17,12 @@ const HOP_MS = 40; // bulk: glide per node
 const DWELL_MS = 70; // stays on each node so the ring is seen around it
 const QUEUE_MAX = 10; // pending nodes kept (latest win)
 const DRAIN_MS = 2000; // closing pass budget, well under the 30 s exec timeout
+const RUSH_MS = 600; // same, once another request is waiting behind the closing pass
 const VISIT_MS = 3000; // apply: past this, the ring jumps from node to node
 const REST_MS = 225; // stays on the last node before leaving
+// Then waits there, idling, until the agent's next call takes it over (the model thinks between
+// calls: removed at once, the cursor vanished ~2 s after reaching its target)
+export const LINGER_MS = 5000;
 const SETTLE_MS = 150; // nodechange events come in batches ~100 ms after the write
 
 // Properties that change as a consequence of layout, not of the script's intent
@@ -27,10 +31,14 @@ const REFLOW = new Set(["x", "y", "width", "height", "relativeTransform", "minWi
 export interface AutoCursor {
   // apply: shows the node about to change (cursor glides there, ring around it)
   visit: (n: SceneNode) => Promise<void>;
+  // exec: a node the script fetched by id, shown like a change (queued, nothing awaited)
+  point: (n: BaseNode | null) => void;
   // Script drives its own cursor: remove ours and stop listening
   yieldTo: () => void;
   // End of the job: show what is left (capped), then remove the cursor
   finish: () => Promise<void>;
+  // Another request waits behind the closing pass: show the rest quickly
+  hurry: () => void;
 }
 
 const isCursorNode = (n: BaseNode | null): boolean => {
@@ -61,6 +69,7 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
   let off = false;
   let pumping: Promise<void> | null = null;
   let draining = false;
+  let rushEnd = 0;
   const t0 = Date.now();
   // exec: switches to bulk once more distinct nodes than PRECISE_MAX have changed
   const seen = new Set<string>();
@@ -77,6 +86,8 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
     while (queue.length && cursor && !off) {
       const n = queue.shift()!;
       if (bulk()) await show(n, HOP_MS, 0);
+      // what is left of the rush budget, shared between the nodes still to show
+      else if (rushEnd) await show(n, Math.max(HOP_MS, Math.min(STEP_MS, (rushEnd - Date.now()) / (queue.length + 1))), 0);
       else if (!draining) await show(n, STEP_MS, DWELL_MS);
       else {
         const each = DRAIN_MS / (queue.length + 1);
@@ -144,11 +155,12 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
     } catch {}
   };
 
-  const close = () => {
+  // linger: the cursor stays on its last node (end of the pass), else it is removed (taken over)
+  const close = (linger = false) => {
     off = true;
     unlisten();
     queue.length = 0;
-    if (cursor) cursor.done();
+    if (cursor) linger ? cursor.hold(LINGER_MS, false) : cursor.done();
     cursor = null;
     live.forEach((n) => {
       try {
@@ -168,7 +180,15 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
       else if (bulk()) await show(v, HOP_MS, 0);
       else await show(v, STEP_MS, DWELL_MS);
     },
-    yieldTo: close,
+    point: (n) => {
+      if (off || !n || !("visible" in n) || isCursorNode(n)) return;
+      const v = visibleOf(n as SceneNode);
+      if (!v) return;
+      seen.add(n.id);
+      push(queue, v);
+      ensure().then(kick);
+    },
+    yieldTo: () => close(),
     finish: async () => {
       if (off) return;
       if (listening) {
@@ -177,7 +197,8 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
         while (!cursor && !starting && !queue.length && !reflow.length && Date.now() - t < SETTLE_MS) await pause(16);
         // One more beat for the rest of the batch, only when a change was seen: a timer
         // costs up to 1 s in Figma, and a read-only script has nothing left to wait for
-        if (cursor || starting || queue.length || reflow.length) await pause(16);
+        // (throttled timers: the wait above was a full beat already, the batch is in)
+        if ((cursor || starting || queue.length || reflow.length) && !(throttled() && Date.now() - t >= SETTLE_MS)) await pause(16);
         unlisten();
         // Only reflow seen (a script that only moved or resized nodes): show that
         if (!queue.length && !cursor && reflow.length) queue.push(...reflow);
@@ -190,8 +211,56 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
         kick();
         await pause(30);
       }
-      if (cursor && !off) await cursor.idle(REST_MS);
-      close();
+      if (cursor && !off) {
+        // Throttled timers: idle() returns at once. An exec has already waited a beat with the
+        // cursor shown; apply has not, its cursor would be removed before it was ever painted.
+        if (!throttled()) await cursor.idle(rushEnd ? REST_MS / 2 : REST_MS);
+        else if (!listen) await pause(REST_MS);
+      }
+      close(!off);
+    },
+    hurry: () => {
+      if (!rushEnd) rushEnd = Date.now() + RUSH_MS;
     },
   };
+}
+
+// Read / expand: the cursor glides to what the agent is reading, rests there, then leaves.
+// Runs beside the read (both yield); the reply does not wait for it. hurry(): another request
+// waits behind it, cut the rest short.
+const POINT_MAX = 3; // targets shown (a selection of many: the first ones)
+const POINT_MS = 900; // rest on the last target so the user sees it
+const POINT_MIN_MS = 500; // same, once another request waits behind the pass
+
+export function pointAt(nodes: SceneNode[], name = "main"): { done: Promise<void>; hurry: () => void } {
+  let rush = false;
+  const live = new Set<SceneNode>();
+  const done = (async () => {
+    const targets = nodes.map(visibleOf).filter((n): n is SceneNode => !!n).slice(0, POINT_MAX);
+    if (!targets.length) return;
+    const cursor = await makeCursor(live, name);
+    let shown = false;
+    try {
+      for (const n of targets) {
+        if (n.removed) continue;
+        cursor.ring.follow(n);
+        await cursor.to(n, rush ? HOP_MS : STEP_MS);
+        if (!rush) await cursor.idle(DWELL_MS);
+      }
+      // hurried (a request waits): the glide shortens, but the cursor still rests on the target a moment
+      const start = Date.now();
+      while (!throttled() && Date.now() < start + (rush ? POINT_MIN_MS : POINT_MS)) await cursor.idle(100);
+      if (throttled() && !rush) await pause(REST_MS);
+      shown = true;
+    } finally {
+      if (shown) cursor.hold(LINGER_MS, false);
+      else cursor.done();
+      live.forEach((n) => {
+        try {
+          if (!n.removed) n.remove();
+        } catch {}
+      });
+    }
+  })().catch(() => {});
+  return { done, hurry: () => (rush = true) };
 }

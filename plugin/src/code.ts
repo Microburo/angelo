@@ -4,7 +4,8 @@
 // to the network itself; the UI iframe holds the WebSocket to the local bridge
 // and relays frames both ways.
 
-import { runExec, settled } from "./exec";
+import { pointAt } from "./autocursor";
+import { afterward, runExec, settled } from "./exec";
 import { nodeOf } from "./lookup";
 import { exportForRpc, initNotes, onNotesMessage } from "./notes";
 import { renderAddendum, snapshot } from "./serialize/addendum";
@@ -15,7 +16,7 @@ import { warnSection } from "./serialize/warn";
 import { Chunk, Session, expandChunk, readRoots } from "./serialize/tree";
 import { applyOps } from "./write/apply";
 import { applyPatch } from "./write/patch";
-import { listFonts, runTextOps } from "./write/text";
+import { listFonts } from "./write/text";
 
 const DEFAULT_BUDGET = 4000;
 
@@ -127,6 +128,8 @@ async function handleRead(params: Record<string, unknown>): Promise<unknown> {
       ? params.budget
       : DEFAULT_BUDGET;
   const { roots, label } = await resolveRoots(params.target);
+  // The cursor points at what is read (not a whole page), beside the read
+  if (params.target !== "page" && !label.startsWith("page:") && params.quiet !== true) afterward(pointAt(roots, agentOf(params)));
   const active = newSession(budget);
 
   const result = await readRoots(roots, active);
@@ -164,6 +167,7 @@ async function handleExpand(params: Record<string, unknown>): Promise<unknown> {
 
   if (typeof params.id === "string") {
     const node = await nodeOf(params.id);
+    if (params.quiet !== true) afterward(pointAt([node as SceneNode], agentOf(params)));
     const before = snapshot(active.legend);
     const result = await readRoots([node as SceneNode], active);
     const addendum = await renderAddendum(active.legend, before);
@@ -188,6 +192,10 @@ async function handleExpand(params: Record<string, unknown>): Promise<unknown> {
     );
   }
 
+  if (params.quiet !== true) {
+    const parent = await figma.getNodeByIdAsync(chunk.parentId);
+    if (parent && "visible" in parent) afterward(pointAt([parent as SceneNode], agentOf(params)));
+  }
   const before = snapshot(active.legend);
   const result = await expandChunk(chunk, active);
   const addendum = await renderAddendum(active.legend, before);
@@ -214,7 +222,8 @@ function dispatch(request: Request): Promise<unknown> {
 async function run(request: Request): Promise<unknown> {
   const params = request.params && typeof request.params === "object" ? request.params : {};
   // Previous exec still closing (cursor drain, undo commit): let it finish first
-  if (request.method !== "ping" && request.method !== "selection") await settled();
+  // a picture or the font list does not touch the canvas: the cursor pass goes on behind it
+  if (!["ping", "selection", "export", "fonts"].includes(request.method)) await settled();
   switch (request.method) {
     case "ping":
       return {
@@ -253,8 +262,6 @@ async function run(request: Request): Promise<unknown> {
       return applyPatch(params as any);
     case "fonts":
       return { fonts: await listFonts(params.query) };
-    case "text":
-      return runTextOps(params.ops, params.revert === true);
     case "export":
       return exportForRpc(params);
     default:

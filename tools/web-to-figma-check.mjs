@@ -1,5 +1,5 @@
 // web-to-figma end to end against a fake plugin, no Figma: what happens to the frame and the run when a step fails.
-// Frame left alone at stage time, optional step failing, plugin lost during the adaptation, capture failing.
+// Frame left alone at stage time, optional step failing, never adapted to the file's tokens, capture failing.
 
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
@@ -11,7 +11,6 @@ import { caseName } from "./web-lib.mjs";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const sent = [];
-let pollFails = 0;
 const answer = (code) => {
   if (code.includes("c.hold();")) return "1:1";
   if (code.includes("globalThis.__webFonts = f; return")) return [];
@@ -31,7 +30,6 @@ const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (method === "ping") return res.end(JSON.stringify({ result: { file: "fake" } }));
     sent.push(params.code);
-    if (params.code.includes("return figma.root.getPluginData") && pollFails-- > 0) return res.end(JSON.stringify({ error: "plugin disconnected" }));
     res.end(JSON.stringify({ result: { value: answer(params.code) } }));
   });
 });
@@ -74,6 +72,7 @@ try {
   const stage = sent.find((c) => c.includes("c.hold();"));
   check("stage does not empty an existing frame", stage && !stage.includes("k.remove()"));
   check("stage does not resize an existing frame", stage && !stage.includes("prev.resize"));
+  check("site colors kept: no adaptation sent", !sent.some((c) => c.includes("H.adapt(")));
 
   const bin = join(dir, "bin");
   mkdirSync(bin);
@@ -82,16 +81,6 @@ try {
   sent.length = 0;
   r = await run(given, { PATH: `${bin}:${process.env.PATH}` });
   check("failing audit: exit 1, listed", r.code === 1 && /failed steps: capture audit/.test(r.out), r);
-  check("failing audit: adaptation still ran", sent.some((c) => c.includes("return figma.root.getPluginData")));
-
-  pollFails = 2;
-  r = await run(given);
-  check("2 polls lost: still exit 0", r.code === 0, r);
-
-  pollFails = 99;
-  r = await run(given);
-  pollFails = 0;
-  check("plugin lost: adaptation listed", r.code === 1 && /failed steps: file adaptation/.test(r.out), r);
 
   sent.length = 0;
   r = await run(["http://127.0.0.1:9/", "--out", join(dir, "dead")]);

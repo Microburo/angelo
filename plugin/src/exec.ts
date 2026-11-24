@@ -17,6 +17,10 @@ import { Patch, RevertLog } from "./write/patch";
 const MAX_IMAGES = 6;
 const SHOT_MAX_DIM = 1024; // px, longest side by default
 
+/** The one PNG export path: H.shot and the rpc `export` (note snapshots) both go through it. Base64. */
+export const exportPng = async (node: any, scale: number): Promise<string> =>
+  figma.base64Encode(await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: scale } }));
+
 export interface ExecImage {
   label: string;
   data: string;
@@ -72,6 +76,7 @@ const makeH = (
   byId: async (id: string) => {
     const node = await figma.getNodeByIdAsync(id);
     log?.keepTree(node, KEEP_DEEP);
+    auto.point(node);
     return node;
   },
 
@@ -207,14 +212,11 @@ const makeH = (
       throw new Error(`H.shot: ${MAX_IMAGES} images max per exec`);
     }
     const s = scale || Math.min(1, SHOT_MAX_DIM / Math.max(node.width, node.height));
-    const bytes = await node.exportAsync({
-      format: "PNG",
-      constraint: { type: "SCALE", value: s },
-    });
+    const data = await exportPng(node, s);
     const label = `${node.name} (${Math.round(node.width)}x${Math.round(
       node.height
     )} @${s.toFixed(2)})`;
-    images.push({ label, data: figma.base64Encode(bytes) });
+    images.push({ label, data });
     return `[image ${images.length}: ${label}]`;
   },
 });
@@ -242,13 +244,15 @@ const locate = (err: unknown, code: string): ExecLocation | null => {
 
 const context = () => ({ file: figma.root.name, page: figma.currentPage.name });
 
-// The `figma` a script sees when its changes must be revertible: create* calls register the
-// new node, getNodeByIdAsync keeps the node it returns. Methods stay bound to the real API.
+// The `figma` a script sees: getNodeByIdAsync shows the node it returns (agent cursor) and, when
+// the changes must be revertible, keeps it; create* calls register the new node. Methods stay
+// bound to the real API.
 // The proxy stands on an empty target: `figma`'s own methods are frozen, and a get trap may not
 // return anything else for a frozen property ("proxy: inconsistent get").
-const recording = (log: RevertLog): PluginAPI => {
+const recording = (log: RevertLog | null, seen: (n: BaseNode | null) => void): PluginAPI => {
   const bound = new Map<PropertyKey, unknown>();
   const note = (made: unknown) => {
+    if (!log) return made;
     if (made && typeof (made as any).then === "function") {
       return (made as Promise<unknown>).then((n) => (log.created(n as BaseNode), n));
     }
@@ -268,7 +272,8 @@ const recording = (log: RevertLog): PluginAPI => {
           name === "getNodeByIdAsync"
             ? async (id: string) => {
                 const n = await figma.getNodeByIdAsync(id);
-                log.keepTree(n, KEEP_DEEP);
+                log?.keepTree(n, KEEP_DEEP);
+                seen(n);
                 return n;
               }
             : /^(create|group$|flatten$|union$|subtract$|intersect$|exclude$)/.test(name)
@@ -296,7 +301,17 @@ const gap = (log: RevertLog): { undoGap?: string } =>
 let closing: Promise<void> = Promise.resolve();
 // A closing pass that never ends must not turn every later request into a timeout until the plugin is reloaded.
 const CLOSING_MAX_MS = 6000;
-export const settled = (): Promise<void> => Promise.race([closing, pause(CLOSING_MAX_MS)]);
+// The closing cursor pass shortens once a request waits behind it (tools chaining visible execs)
+let hurry: () => void = () => {};
+// A cursor pass started outside an exec (read / expand pointing at its target): later requests wait for it the same way
+export const afterward = (pass: { done: Promise<void>; hurry: () => void }): void => {
+  hurry = pass.hurry;
+  closing = Promise.all([closing, pass.done]).then(() => {});
+};
+export const settled = (): Promise<void> => {
+  hurry();
+  return Promise.race([closing, pause(CLOSING_MAX_MS)]);
+};
 
 // quiet: no agent cursor and no closing wait. Plugin timers are clamped to ~1 s, so the
 // nodechange settle of a cursor pass costs 1–6 s per exec: tools issuing many small execs
@@ -321,7 +336,7 @@ export async function runExec(code: string, file?: unknown, quiet = false, rever
         if (!c.removed) c.remove();
       } catch {}
     });
-  // Every write shows the agent cursor on what it touches (nothing on a read)
+  // Every write, and every node the script fetches, shows the agent cursor on it
   const auto = autoCursor(!quiet, 0, agent);
   const settle = async () => {
     try {
@@ -337,6 +352,7 @@ export async function runExec(code: string, file?: unknown, quiet = false, rever
   const close = () => {
     if (closed) return;
     closed = true;
+    hurry = auto.hurry;
     closing = settle().then(() => {
       dropCursors();
       figma.commitUndo();
@@ -346,7 +362,7 @@ export async function runExec(code: string, file?: unknown, quiet = false, rever
   let back: { revert?: Patch | null; undoGap?: string } | null = null;
   try {
     const fn = new Function("figma", "H", `return (async () => {\n${code}\n})()`);
-    const value = await fn(log ? recording(log) : figma, makeH(images, cursors, auto, log, agent));
+    const value = await fn(log || !quiet ? recording(log, quiet ? () => {} : auto.point) : figma, makeH(images, cursors, auto, log, agent));
     back = log ? { revert: await log.patch(), ...gap(log) } : {};
     const safe = toJSONSafe(value);
     close();

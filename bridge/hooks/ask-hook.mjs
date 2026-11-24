@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Ported from Retoucher (https://github.com/alicorak/retoucher), MIT License, Copyright (c) 2026 Ali Çorak. See THIRD_PARTY_LICENSES.
 // Claude Code PreToolUse hook for AskUserQuestion and ExitPlanMode: while the angelo Figma panel is open and
 // Claude is on a note, the questions or the plan show in the panel and the answer goes back as the tool's
 // input. Otherwise, or when nobody answers in time, it prints nothing and the terminal shows them as usual.

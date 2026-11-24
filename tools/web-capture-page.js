@@ -55,7 +55,10 @@ globalThis.__angeloPrepareRun = async (opts, held) => {
   const H = () => Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
   globalThis.__angeloRenderAll();
   const lazy = [...document.querySelectorAll('img[loading="lazy"]')];
-  for (const i of lazy) i.loading = "eager";
+  // pictures the page mounts later (winstontaylor: carousel cards rendered by its script) come in
+  // lazy too, and a lazy picture in a clipped row is never requested: each pass below takes them
+  const eager = () => { for (const i of document.querySelectorAll('img[loading="lazy"]')) { i.loading = "eager"; if (!lazy.includes(i)) lazy.push(i); } };
+  eager();
   // the page scrolls inside one of its own elements (oatly: a framed app, the body held at 100vh):
   // it and its ancestors are made as tall as its content, in px, until __angeloRelock, so the page is
   // as tall as what it holds for the capture, the scroll and the shot. Its direct children keep the
@@ -132,6 +135,7 @@ globalThis.__angeloPrepareRun = async (opts, held) => {
   let seen = performance.getEntriesByType("resource").length;
   let quietFrom = now();
   while (left() > 0) {
+    eager();
     await globalThis.__angeloSleep(100);
     const n = performance.getEntriesByType("resource").length;
     if (n !== seen) { seen = n; quietFrom = now(); }

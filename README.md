@@ -63,7 +63,7 @@ The answer was a text format first, and the tooling around it second.
          │ HTTP /rpc
 ┌────────┴───────────────────────────────────────────────────────────────┐
 │  MCP server (stdio)       angelo_read · angelo_expand · angelo_apply   │
-│                           local_figma_use · note_* tools               │
+│                           local_figma_use · note_get · note_apply      │
 └────────┬───────────────────────────────────────────────────────────────┘
          │ stdio
      AI client (Claude Code, Claude Desktop, Cursor…)
@@ -176,7 +176,8 @@ Full grammar and examples: [docs/format.md](docs/format.md).
 | `angelo_expand` | Returns one chunk of the last read |
 | `angelo_apply` | Typed write operations on the last read |
 | `local_figma_use` | Runs Plugin API JavaScript in the open file (`figma` and `H` in scope) |
-| `note_*` | Notes workflow: list, claim, show, step, ask, plan, snapshot, finish, undo… |
+| `note_get` | Lists open notes, or shows one note (thread, targets, files, options) |
+| `note_apply` | Ops on one note in one call: claim (returns the read of its target), split, step, say, ask, plan, rewrite, finish |
 
 Several agents can share one bridge: each tool takes an `agent` parameter, and each agent keeps its own read session.
 
@@ -192,7 +193,7 @@ The watcher does the groundwork before the agent wakes up. The bridge holds a lo
 
 The designer can undo a note in one click, answer questions the agent asks, and approve or reject a plan before larger changes. Permission prompts and questions from Claude Code show in the panel through hooks (`bridge/hooks/`). Up to five agents can work on notes at once.
 
-The Notes workflow and panel UX are ported from [Retoucher](https://github.com/alicorak/retoucher) by Ali Çorak (MIT).
+The Notes workflow and panel UX are inspired by [Retoucher](https://github.com/alicorak/retoucher) by Ali Çorak (MIT).
 
 ## Web to Figma
 
@@ -281,7 +282,7 @@ A map of every file, with the gotchas of plugin execution: [docs/files.md](docs/
 
 Angelo builds on the work of others:
 
-- **[Retoucher](https://github.com/alicorak/retoucher)** by Ali Çorak (MIT): the Notes feature ports its features, workflow and panel UX.
+- **[Retoucher](https://github.com/alicorak/retoucher)** by Ali Çorak (MIT): the Notes feature is inspired by its features, workflow and panel UX.
 - **[CUI](https://github.com/yappologistic/CUI)** by the CUI authors (MIT): Angelo's interface and component library take their visual design from CUI, with our own adjustments, rebuilt on Angelo's tokens.
 - **[shadcn/ui kit for Figma, Community Edition](https://shadcn-ui-kit.pages.dev)** by Obra Studio BV (CC BY 4.0): reference for component structure only, extracted into `grammar/shadcn/`; no styles taken.
 - **[shadcn/ui](https://ui.shadcn.com)** by shadcn (MIT): component descriptions.

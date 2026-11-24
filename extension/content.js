@@ -544,8 +544,10 @@
     // iframes (ads, embeds) and blocks read empty (a carousel rendered in view): each scrolled into view, shot from the viewport
     {
       say("shooting iframes and blocks read empty…");
-      const fr = await globalThis.__angeloFrameShots(capture, (rect) => unseen(async () => (await ask({ type: "view", rect, dpr: devicePixelRatio })).data || null));
-      prep.shots = fr;
+      // (a shot refused by the browser is kept with the capture: null alone reads as a flat rect)
+      let refused;
+      const fr = await globalThis.__angeloFrameShots(capture, (rect) => unseen(async () => { const r = await ask({ type: "view", rect, dpr: devicePixelRatio }); if (r.error) refused = r.error; return r.data || null; }));
+      prep.shots = refused ? { ...fr, error: refused } : fr;
       say(`shot in view: ${fr.got}/${fr.frames}${fr.skipped ? `, ${fr.skipped} left out (time budget)` : ""}`);
     }
     // the reference screenshot, overlay still hidden: the build is checked against it
@@ -559,14 +561,25 @@
       // (the reference only serves the bridge's check)
       if (offline) shot = {};
       else {
+        // a tab the browser no longer paints (window covered by another app, tab switched) gives
+        // no pixels to either shot (spellbook: both failed, no page.jpg): waited for, in view
+        for (let t = Date.now(); document.hidden && Date.now() - t < 30000; ) {
+          say("reference shot needs this tab visible: bring it back to the front…");
+          await globalThis.__angeloSleep(300);
+        }
+        const t1 = Date.now();
         say(`reference shot, ${height} px…`);
         // scrolled and stitched like GoFullPage (the page's reveals run); the beyond-viewport shot
         // when the document does not scroll or a tile fails
         shot = await unseen(() => stripShot(height, vw, prep.vh)).catch((e) => ({ error: e.message || String(e) }));
         if (shot.error) {
           say(`reference shot (${shot.error}), whole page at once…`);
+          const first = shot.error;
           shot = await unseen(() => ask({ type: "shot", dpr: devicePixelRatio, width: vw, height }));
+          // both failed: both reasons go to the bridge log, with what the tab was showing
+          if (shot.error) shot = { error: `scrolled: ${first} · whole page: ${shot.error} · tab ${document.visibilityState}, ${innerWidth}x${innerHeight} @${devicePixelRatio}, ${height} px` };
         }
+        prep.shotMs = Date.now() - t1;
       }
     } finally {
       document.documentElement.style.scrollbarGutter = gutter;

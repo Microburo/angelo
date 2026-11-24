@@ -4,7 +4,7 @@ Solved techniques. Index and rule → [../techniques.md](../techniques.md).
 
 | Page technique | Capture (`web-capture-page.js`) | Build (`web-layout` / `web-build`) |
 |---|---|---|
-| Animated state stacks left in the DOM | — | guarded by `web-check`: stacked texts, line by line |
+| Animated state stacks left in the DOM | — | guard `web-check`: stacked texts, line by line |
 | Layout miss only visible once built (flow offset lost, row collapsed onto its neighbour) | — | `web-compare` lists visible Figma texts overlapping by ≥ half of the smaller one, with their node ids |
 | SVG image over a text (shimmer sweep, glow) | — | not counted as opaque (`web-check`) |
 | One narrow glyph text ("·" separator, 3 px wide) | — | drawn (`web-check` tiny texts: more than one glyph only) |

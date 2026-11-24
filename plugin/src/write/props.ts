@@ -7,12 +7,16 @@
 // guessed at.
 
 import { fontKey, loadFont } from "../fonts";
+import { loadTextFonts } from "./patch";
+import { closestStyle, stylesOf } from "./text";
 import { slug } from "../serialize/format";
 import { Legend } from "../serialize/legend";
 import { CORNER_FIELDS, PAD_FIELDS } from "../serialize/node";
 
 export interface WriteCtx {
   legend: Legend;
+  /** `seg:start-end` of the same props: the text range the font props reach (default: all of it) */
+  seg?: string;
 }
 
 type Applier = (node: any, value: string, ctx: WriteCtx) => Promise<void> | void;
@@ -207,11 +211,26 @@ async function setPaints(
   );
 }
 
+/** Calls `fn` on each stretch of one font and size inside the range (fonts loaded first). */
+async function eachRun(node: any, ctx: WriteCtx, fn: (start: number, end: number, run: any) => unknown): Promise<void> {
+  if (node.type !== "TEXT") throw new Error("TEXT node expected");
+  await loadTextFonts(node);
+  const m = ctx.seg ? /^(\d+)-(\d+)$/.exec(ctx.seg) : null;
+  const from = m ? Number(m[1]) : 0;
+  const to = Math.min(m ? Number(m[2]) : Infinity, node.characters.length);
+  for (const run of node.getStyledTextSegments(["fontName", "fontSize"])) {
+    const start = Math.max(from, run.start);
+    const end = Math.min(to, run.end);
+    if (start < end) await fn(start, end, run);
+  }
+}
+
 async function setFont(node: any, value: string, ctx: WriteCtx): Promise<void> {
   if (node.type !== "TEXT") throw new Error("font: TEXT node expected");
   const style = labelled(ctx.legend.styles.values(), value);
   if (style) {
-    await node.setTextStyleIdAsync(style.id);
+    if (ctx.seg) await eachRun(node, ctx, (a, b) => node.setRangeTextStyleIdAsync(a, b, style.id));
+    else await node.setTextStyleIdAsync(style.id);
     return;
   }
   const parts = value.split(" ");
@@ -224,6 +243,13 @@ async function setFont(node: any, value: string, ctx: WriteCtx): Promise<void> {
   if (!family || !weight) throw new Error("font: family and style expected before the size");
   const fontName: FontName = { family, style: weight };
   await loadFont(fontName);
+  if (ctx.seg) {
+    await eachRun(node, ctx, (a, b) => {
+      node.setRangeFontName(a, b, fontName);
+      node.setRangeFontSize(a, b, size);
+    });
+    return;
+  }
   node.fontName = fontName;
   node.fontSize = size;
 }
@@ -266,6 +292,7 @@ function unquote(value: string, key: string): string {
 }
 
 function unit(value: string): LineHeight | LetterSpacing {
+  if (value === "auto") return { unit: "AUTO" } as LineHeight;
   return value.endsWith("%")
     ? { value: Number(value.slice(0, -1)), unit: "PERCENT" }
     : { value: Number(value), unit: "PIXELS" };
@@ -677,14 +704,36 @@ export const WRITABLE: Record<string, Applier> = {
   ov: async (node, value, ctx) => (await resolveOverrides(node, value, ctx))(),
   font: (node, value, ctx) => setFont(node, value, ctx),
   text: (node, value) => setCharacters(node, value),
-  lh: (node, value) => {
+  lh: (node, value, ctx) => {
     must(node, "lineHeight", "lh");
+    if (ctx.seg) return eachRun(node, ctx, (a, b) => node.setRangeLineHeight(a, b, unit(value)));
     node.lineHeight = unit(value);
   },
-  ls: (node, value) => {
+  ls: (node, value, ctx) => {
     must(node, "letterSpacing", "ls");
+    if (ctx.seg) return eachRun(node, ctx, (a, b) => node.setRangeLetterSpacing(a, b, unit(value)));
     node.letterSpacing = unit(value);
   },
+  // `seg` only selects the range of the font props (`fs`, `family`, `style`, `font`, `lh`, `ls`)
+  seg: (node) => must(node, "characters", "seg"),
+  // size: 24, or +2 / -2 from each run's own size
+  fs: (node, value, ctx) =>
+    eachRun(node, ctx, (a, b, run) => node.setRangeFontSize(a, b, /^[+-]/.test(value) ? Math.max(1, run.fontSize + Number(value)) : Number(value))),
+  // another family keeps each run's weight as near as it can
+  family: async (node, value, ctx) => {
+    const styles = await stylesOf(value);
+    await eachRun(node, ctx, async (a, b, run) => {
+      const fontName = { family: value, style: closestStyle(run.fontName.style, styles) || run.fontName.style };
+      await loadFont(fontName);
+      node.setRangeFontName(a, b, fontName);
+    });
+  },
+  style: (node, value, ctx) =>
+    eachRun(node, ctx, async (a, b, run) => {
+      const fontName = { family: run.fontName.family, style: value };
+      await loadFont(fontName);
+      node.setRangeFontName(a, b, fontName);
+    }),
   case: (node, value) => {
     must(node, "textCase", "case");
     node.textCase = pick(CASE, value, "case");
@@ -915,6 +964,27 @@ export async function preflight(
           }
           unquote(value, key);
           break;
+        case "seg":
+          textOnly("characters", key);
+          break;
+        case "fs":
+          textOnly("fontSize", key);
+          if (!/^[+-]?\d+(\.\d+)?$/.test(value)) throw new Error("fs: a number, or +N / -N from the current size");
+          break;
+        case "family":
+          textOnly("fontName", key);
+          if (!(await stylesOf(value)).length) throw new Error(`family: "${value}" is not installed — angelo_status fonts:"${value}" lists the installed ones`);
+          break;
+        case "style":
+          textOnly("fontName", key);
+          if (typeof node.fontName !== "symbol") {
+            try {
+              await loadFont({ family: node.fontName.family, style: value });
+            } catch {
+              throw new Error(`style: "${node.fontName.family} ${value}" is not available`);
+            }
+          }
+          break;
         case "lh":
           textOnly("lineHeight", key);
           break;
@@ -965,8 +1035,9 @@ export async function applyProps(
   ctx: WriteCtx
 ): Promise<string[]> {
   const done: string[] = [];
+  const here = props.seg ? { ...ctx, seg: props.seg } : ctx;
   for (const key of Object.keys(props)) {
-    await WRITABLE[key](node as any, props[key], ctx);
+    await WRITABLE[key](node as any, props[key], here);
     done.push(key);
   }
   return done;

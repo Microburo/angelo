@@ -9,9 +9,10 @@ is used under.
 1. Retoucher, by Ali Çorak
    https://github.com/alicorak/retoucher
 
-The Notes feature (the notes panel of the plugin, bridge/src/notes.mjs,
-bridge/src/watch.mjs, the note_* MCP tools, bridge/hooks/ and
-skill/angelo-notes/) ports the features, workflow and panel UX of Retoucher.
+The Notes feature (plugin/src/panel/, plugin/src/notes/, bridge/src/notes.mjs,
+bridge/src/watch.mjs, the note_get / note_apply MCP tools, bridge/hooks/ and
+skill/angelo-notes/) is written for Angelo and inspired by the features,
+workflow and panel UX of Retoucher.
 
 MIT License
 

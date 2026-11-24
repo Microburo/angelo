@@ -1,4 +1,4 @@
-// One line per note, shared by note_wait (MCP) and the notes watcher.
+// One line per note, shared by note_get (MCP) and the notes watcher.
 export function noteLine(it) {
   const last = it.thread.at(-1);
   const fromUser = last?.from === "user";
@@ -11,7 +11,6 @@ export function noteLine(it) {
     it.planFirst ? "plan first" : "",
     it.skill ? `skill ${it.skill}` : "",
     it.library ? `library ${it.library}` : "",
-    it.references ? `references: ${it.references.count} from Mobbin` : "",
     it.mentions?.length ? `${it.mentions.length} mention(s)` : "",
     it.attachments?.length ? `${it.attachments.length} file(s)` : "",
     it.batchId ? `batch ${it.batchId} (${it.batchMode})` : "",

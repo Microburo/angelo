@@ -6,6 +6,7 @@
 // one case a client ends by pid, and only when nothing is in flight on it.
 
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { codeVersion } from "./version.mjs";
@@ -16,6 +17,51 @@ const SERVER = join(here, "server.mjs");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const run = (cmd, args) =>
   new Promise((resolve) => execFile(cmd, args, { timeout: 3000 }, (error, stdout) => resolve(error ? "" : String(stdout))));
+
+// A connection refused (or a missing socket) fails before a byte is sent: the call never reached
+// the bridge, so sending it again cannot run it twice. Any other failure may come after.
+const refusedBeforeSend = (error) => {
+  const code = error?.cause?.code ?? error?.code;
+  return code === "ECONNREFUSED" || code === "ENOENT" || code === "EADDRNOTAVAIL";
+};
+
+/**
+ * One HTTP call to the bridge, the same way for every local client. A write carries an
+ * `x-angelo-rid` header (the bridge answers a repeated rid with the first outcome, never runs it
+ * twice). Refused before sending: `start()` (when given) brings the bridge up and the call is sent
+ * once more with the same rid. Returns the Response.
+ */
+export async function bridgeFetch(base, path, { method = "GET", body, timeout, rid, start } = {}) {
+  const headers = { "content-type": "application/json" };
+  if (method !== "GET") headers["x-angelo-rid"] = rid || randomUUID();
+  const send = () =>
+    fetch(base + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: timeout ? AbortSignal.timeout(timeout) : undefined,
+    });
+  try {
+    return await send();
+  } catch (error) {
+    if (error.name === "TimeoutError") throw error;
+    if (!refusedBeforeSend(error)) {
+      const why = error?.cause?.code || error?.cause?.message || error.message;
+      throw new Error(`bridge connection lost during the call (${why}) — the call may have run in Figma: read before retrying`);
+    }
+    if (!start) throw new Error(`bridge unreachable on ${base}`);
+    await start();
+    return send();
+  }
+}
+
+/** bridgeFetch, then the JSON payload; a refusal or an `error` field throws with the bridge's words. */
+export async function bridgeCall(base, path, options) {
+  const response = await bridgeFetch(base, path, options);
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.error) throw new Error(payload.error || `bridge ${response.status}`);
+  return payload;
+}
 
 export const figmaRunning = async () => (await run("pgrep", ["-x", "Figma"])).trim() !== "";
 
@@ -104,8 +150,15 @@ export function makeClient({ role, entry, port = Number(process.env.ANGELO_PORT 
     return starting;
   }
 
+  // `start: false` for a caller that must never bring the bridge up (the watcher, while Figma is closed)
+  const start = async () => {
+    if (!(await ensure())) throw new Error(`bridge unreachable on ${base} (npm run bridge)`);
+  };
+  const fetchBridge = (path, options = {}) => bridgeFetch(base, path, { ...options, start: options.start === false ? undefined : start });
+  const call = (path, options = {}) => bridgeCall(base, path, { ...options, start: options.start === false ? undefined : start });
+
   /** True once the client's own source changed on disk: it runs old code until restarted. */
   const outdated = () => codeVersion(entry) !== version;
 
-  return { base, version, health, hello, ensure, outdated };
+  return { base, version, health, hello, ensure, outdated, fetch: fetchBridge, call };
 }

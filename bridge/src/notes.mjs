@@ -1,15 +1,17 @@
 // Notes: a designer leaves a note on layers or the page in the plugin panel, Claude picks it up,
-// works on it with the Angelo tools and answers in the note. Ported from Retoucher
-// (MIT, Copyright (c) 2026 Ali Çorak — see THIRD_PARTY_LICENSES) onto the Angelo bridge:
+// works on it with the Angelo tools and answers in the note.
 //   - the panel talks over the plugin WebSocket (frames below), never over HTTP
-//   - local tools (MCP, hooks) use HTTP routes that refuse any Origin, like /rpc
-//   - waiting (new notes, answers) is a long poll held by the bridge, not a polling loop
+//   - local tools (MCP, hooks, watcher) use HTTP routes that refuse any Origin, like /rpc; a write
+//     carrying `x-angelo-rid` runs once (the bridge's `dedup`, shared with /rpc)
+//   - waiting (new notes, answers) is one long poll held by the bridge (`hold`), not a polling loop
+//   - storage: one file per note (<data>/notes/<id>.json) + <data>/meta.json (seq, skills, models)
 //
 // Panel → bridge frames: notes-get, note-create, note-reply, note-delete, note-undo,
 //   note-img, perm-answer, note-config, notes-comments
 // Bridge → panel frames: notes (whole state, debounced), note-created, note-img,
 //   notes-comments, note-error
-import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, renameSync, readdirSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { homedir } from "node:os";
 
@@ -23,6 +25,7 @@ const PATCH_KEYS = ["set", "remove", "move", "swap", "bind", "variables", "text"
 const MODEL_ID = /^[A-Za-z0-9._:-]{1,60}$/;
 const IMG_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 const MAX_BODY = 120 * 1024 * 1024;
+const READ_MS = 120000;
 
 const now = () => new Date().toISOString();
 const str = (v, n = 120) => String(v ?? "").replace(/[\u0000-\u001f]/g, "").slice(0, n);
@@ -44,21 +47,70 @@ const cleanQuestions = (qs) =>
 export function createNotes({ send, call, panelOpen, log = () => {} }) {
   const DATA = process.env.ANGELO_DATA ? process.env.ANGELO_DATA : join(homedir(), ".angelo", "notes");
   const IMAGES = join(DATA, "images");
-  const DB = join(DATA, "notes.json");
+  const NOTES = join(DATA, "notes");
+  const META = join(DATA, "meta.json");
+  const LEGACY = join(DATA, "notes.json");
   const CONFIG = join(DATA, "config.json");
   mkdirSync(IMAGES, { recursive: true });
+  mkdirSync(NOTES, { recursive: true });
 
-  let db = { seq: 0, items: [], skills: [], models: [] };
-  try {
-    db = { ...db, ...JSON.parse(readFileSync(DB, "utf8")) };
-  } catch {}
-
-  const save = () => {
-    const tmp = DB + ".tmp";
-    writeFileSync(tmp, JSON.stringify(db, null, 2));
-    renameSync(tmp, DB);
+  const bad = (message, code = 400) => Object.assign(new Error(message), { code });
+  const ok = (body, status = 200) => ({ status, body });
+  const needText = (b) => {
+    if (!b.text || !String(b.text).trim()) throw bad("text required");
   };
-  const find = (id) => db.items.find((i) => i.id === String(id));
+
+  const imagePath = (file) => join(IMAGES, file);
+  const noteFile = (id) => join(NOTES, `${id}.json`);
+  const writeAtomic = (file, value) => {
+    writeFileSync(file + ".tmp", JSON.stringify(value));
+    renameSync(file + ".tmp", file);
+  };
+
+  // A single notes.json (before one file per note) is split once, then kept as notes.json.bak.
+  // Fields of removed features go with it: Mobbin references, intent, the selection picture.
+  if (existsSync(LEGACY)) {
+    try {
+      const old = JSON.parse(readFileSync(LEGACY, "utf8"));
+      for (const it of old.items || []) {
+        const gone = [it.imageFile, ...(it.nodes || []).map((n, i) => (n.hasImage ? `${it.id}-t${i + 1}.png` : null))];
+        for (const f of gone) if (f) rmSync(imagePath(f), { force: true });
+        delete it.imageFile;
+        delete it.intent;
+        delete it.references;
+        for (const n of it.nodes || []) {
+          delete n.image;
+          delete n.hasImage;
+        }
+        writeAtomic(noteFile(it.id), it);
+      }
+      writeAtomic(META, { seq: old.seq || 0, skills: old.skills || [], models: old.models || [] });
+      renameSync(LEGACY, LEGACY + ".bak");
+    } catch (error) {
+      log(`notes.json migration failed: ${error.message || error}`);
+    }
+  }
+
+  const readJsonFile = (file) => {
+    try {
+      return JSON.parse(readFileSync(file, "utf8"));
+    } catch {
+      return null;
+    }
+  };
+  const meta0 = readJsonFile(META) || {};
+  const meta = { seq: meta0.seq || 0, skills: meta0.skills || [], models: meta0.models || [] };
+  let items = readdirSync(NOTES)
+    .filter((f) => /^\d+\.json$/.test(f))
+    .map((f) => readJsonFile(join(NOTES, f)))
+    .filter((it) => it && it.id)
+    .sort((a, b) => Number(a.id) - Number(b.id));
+  for (const it of items) meta.seq = Math.max(meta.seq, Number(it.id));
+
+  // only the note that changed is written
+  const saveNote = (it) => writeAtomic(noteFile(it.id), it);
+  const saveMeta = () => writeAtomic(META, meta);
+  const find = (id) => items.find((i) => i.id === String(id));
 
   const config = () => {
     try {
@@ -90,15 +142,13 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     for (const [k, p] of perms) if (Date.now() - p.at > PERM_TTL) perms.delete(k);
   };
 
-  // ---------- waiters (long polls) ----------
-  const waiters = new Set();
-  const wake = () => {
-    for (const w of [...waiters]) w.check();
-  };
+  // ---------- held waits (long polls) wake on every change ----------
+  const bus = new EventEmitter();
+  bus.setMaxListeners(0);
   let pushTimer = null;
   function changed() {
     lastListening = listening();
-    wake();
+    bus.emit("change");
     if (pushTimer) return;
     pushTimer = setTimeout(() => {
       pushTimer = null;
@@ -106,24 +156,21 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     }, 50);
   }
 
-  const imagePath = (file) => join(IMAGES, file);
   function publicItem(it) {
-    const { imageFile, attachments = [], ...rest } = it;
+    const { attachments = [], ...rest } = it;
     return {
       ...rest,
       attachments: attachments.map((a) => ({ n: a.n, name: a.name, mime: a.mime, size: a.size || null, path: imagePath(a.file) })),
-      nodes: (it.nodes || []).map((n, i) => ({ ...n, imagePath: n.hasImage ? imagePath(`${it.id}-t${i + 1}.png`) : null })),
-      imagePath: imageFile ? imagePath(imageFile) : null,
+      thread: it.thread.map((t) => (t.images ? { ...t, images: t.images.map((im) => ({ ...im, path: imagePath(im.file) })) } : t)),
       hasBefore: existsSync(imagePath(`${it.id}-before.png`)),
       hasAfter: existsSync(imagePath(`${it.id}-after.png`)),
     };
   }
   // the panel needs no local paths and no raw patch, only whether Undo is possible
   function panelItem(it) {
-    const { imageFile, attachments = [], patch, ...rest } = it;
+    const { attachments = [], patch, ...rest } = it;
     return {
       ...rest,
-      hasImage: !!imageFile,
       attachments: attachments.map((a) => ({ n: a.n, name: a.name, mime: a.mime, size: a.size || null })),
       hasPatch: !!patch && PATCH_KEYS.some((k) => patch[k]?.length),
       hasBefore: existsSync(imagePath(`${it.id}-before.png`)),
@@ -136,32 +183,28 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     return `https://www.figma.com/design/${it.fileKey}/${encodeURIComponent(it.fileName || "file")}?node-id=${realId.replace(":", "-")}`;
   }
 
-  const meta = () => ({
+  const panelMeta = () => ({
     claude: listening(),
     comments: !!figmaToken(),
-    skills: db.skills || [],
-    models: db.models || [],
-    count: db.items.length,
+    skills: meta.skills,
+    models: meta.models,
+    count: items.length,
   });
   function push() {
     prunePerms();
     send({
       type: "notes",
-      items: db.items.map(panelItem),
+      items: items.map(panelItem),
       perms: [...perms.values()].filter((p) => p.status === "pending").map(publicPerm),
-      meta: meta(),
+      meta: panelMeta(),
     });
   }
 
   // ---------- operations shared by HTTP and frames ----------
   function create(b) {
-    if (!b.note || !String(b.note).trim()) throw Object.assign(new Error("note required"), { code: 400 });
-    const id = String(++db.seq);
-    let imageFile = null;
-    if (b.image) {
-      imageFile = `${id}.png`;
-      writeFileSync(imagePath(imageFile), Buffer.from(b.image, "base64"));
-    }
+    if (!b.note || !String(b.note).trim()) throw bad("note required", 400);
+    const id = String(++meta.seq);
+    saveMeta();
     const attachments = [];
     for (const a of (Array.isArray(b.attachments) ? b.attachments : []).slice(0, 8)) {
       if (!a || !a.data) continue;
@@ -177,17 +220,11 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     const nodes = [];
     for (const raw of (Array.isArray(b.nodes) ? b.nodes : []).slice(0, 12)) {
       if (!raw || !raw.id) continue;
-      const i = nodes.length + 1;
       const node = { id: String(raw.id), name: str(raw.name), type: String(raw.type || ""), w: raw.w ?? null, h: raw.h ?? null };
       if (raw.page) node.page = str(raw.page);
       if (raw.pageId) node.pageId = String(raw.pageId);
-      if (raw.image) {
-        writeFileSync(imagePath(`${id}-t${i}.png`), Buffer.from(raw.image, "base64"));
-        node.hasImage = true;
-      }
       nodes.push(node);
     }
-    if (!imageFile && nodes[0]?.hasImage) imageFile = `${id}-t1.png`;
     const it = {
       id,
       status: "pending",
@@ -199,9 +236,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       pageId: b.pageId ? str(b.pageId, 40) : null,
       nodes,
       note: String(b.note).trim().slice(0, 20000),
-      intent: b.intent ? str(b.intent, 20) : "change",
       priority: b.priority === "urgent" ? "urgent" : "normal",
-      imageFile,
       batchId: b.batchId ? str(b.batchId, 40) : null,
       batchMode: b.batchMode === "parallel" ? "parallel" : b.batchId ? "order" : null,
       mentions: (Array.isArray(b.mentions) ? b.mentions : [])
@@ -214,9 +249,6 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       library: b.library ? str(b.library) : null,
       variations: Math.max(1, Math.min(6, Number(b.variations) || 1)),
       useComments: b.useComments === "summarize" ? "summarize" : b.useComments ? "apply" : null,
-      references: b.references && b.references.source === "mobbin"
-        ? { source: "mobbin", count: Math.max(2, Math.min(16, Number(b.references.count) || 6)) }
-        : null,
       model: b.model && MODEL_ID.test(b.model) ? String(b.model) : null,
       modelName: b.model && b.modelName ? str(b.modelName, 60) : null,
       planFirst: !!b.planFirst,
@@ -225,16 +257,16 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       attachments,
       thread: [],
     };
-    db.items.push(it);
-    save();
+    items.push(it);
+    saveNote(it);
     changed();
     return it;
   }
 
   function message(it, b) {
     const from = b.from === "claude" ? "claude" : "user";
-    if (!b.text || !String(b.text).trim()) throw Object.assign(new Error("text required"), { code: 400 });
-    if (from === "claude" && b.status && !STATUSES.includes(b.status)) throw Object.assign(new Error("bad status"), { code: 400 });
+    needText(b);
+    if (from === "claude" && b.status && !STATUSES.includes(b.status)) throw bad("bad status", 400);
     const images = [];
     if (from === "claude" && Array.isArray(b.images)) {
       for (const im of b.images.slice(0, 16)) {
@@ -266,11 +298,13 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     // a user message is unread until Claude answers; it re-opens a finished note
     if (from === "user") {
       it.unread = true;
+      // the watcher's dedup key: Claude's own writes (patch, progress, pictures) bump updatedAt, not this
+      it.userAt = now();
       if (it.status !== "working") it.status = "pending";
     } else it.unread = false;
     if (from === "claude" && b.status) it.status = b.status;
     it.updatedAt = now();
-    save();
+    saveNote(it);
     changed();
   }
 
@@ -280,7 +314,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   // agents on a note in Working: its own agent and the helpers it was split between
   function busyAgents(except) {
     const busy = new Set();
-    for (const i of db.items) {
+    for (const i of items) {
       if (i === except || i.status !== "working") continue;
       if (i.agent) busy.add(i.agent);
       for (const h of i.helpers || []) busy.add(h);
@@ -295,15 +329,15 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     if (it.agent) busy.add(it.agent);
     it.helpers = AGENTS.slice(1).filter((a) => !busy.has(a)).slice(0, Math.max(0, Math.min(4, Number(parts) || 0)));
     it.updatedAt = now();
-    save();
+    saveNote(it);
     changed();
     return it.helpers;
   }
 
   function pickAgent(it) {
-    const working = db.items.filter((i) => i !== it && i.status === "working" && i.agent);
+    const working = items.filter((i) => i !== it && i.status === "working" && i.agent);
     if (it.batchId && it.batchMode === "order") {
-      const mate = db.items.find((i) => i !== it && i.batchId === it.batchId && i.agent && i.status === "working");
+      const mate = items.find((i) => i !== it && i.batchId === it.batchId && i.agent && i.status === "working");
       if (mate) return mate.agent;
     }
     const busy = busyAgents(it);
@@ -312,61 +346,103 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     return [...AGENTS.slice(1), AGENTS[0]].find((a) => !busy.has(a)) || null;
   }
 
-  function setStatus(it, b) {
-    if (b.status) {
-      if (!STATUSES.includes(b.status)) throw Object.assign(new Error("bad status"), { code: 400 });
-      if (b.status !== "working") it.helpers = [];
-      if (b.status === "working" && it.status !== "working") {
-        const agent = pickAgent(it);
-        if (!agent) throw Object.assign(new Error("agents busy: all five are on a note"), { code: 409 });
-        it.agent = agent;
-      }
-      if (b.status === "working" && it.status !== "working") it.progress = [];
-      if (b.status === "working") it.unread = false;
-      it.status = b.status;
+  // The note enters Working (409 when no agent is free), steps reset
+  function setWorking(it) {
+    if (it.status !== "working") {
+      const agent = pickAgent(it);
+      if (!agent) throw bad("agents busy: all five are on a note", 409);
+      Object.assign(it, { agent, progress: [], status: "working" });
     }
-    if (Array.isArray(b.focus)) it.focus = b.focus.map(String).slice(0, 500);
+    it.unread = false;
     it.updatedAt = now();
-    save();
+    saveNote(it);
     changed();
   }
 
   // a revert goes in front: the newest change is undone first, the oldest state wins
-  function addPatch(it, patch, replace = false) {
+  function addPatch(it, patch) {
     if (!patch || !PATCH_KEYS.some((k) => Array.isArray(patch[k]) && patch[k].length)) return false;
-    const old = replace || !it.patch ? emptyPatch() : it.patch;
+    const old = it.patch || emptyPatch();
     it.patch = Object.fromEntries(PATCH_KEYS.map((k) => [k, [...(Array.isArray(patch[k]) ? patch[k] : []), ...(old[k] || [])]]));
     it.reverted = false;
     it.updatedAt = now();
-    save();
+    saveNote(it);
     changed();
     return true;
   }
 
   function remove(it) {
-    db.items = db.items.filter((i) => i !== it);
-    const files = [it.imageFile, `${it.id}-before.png`, `${it.id}-after.png`,
+    items = items.filter((i) => i !== it);
+    const files = [`${it.id}-before.png`, `${it.id}-after.png`,
       ...(it.attachments || []).map((a) => a.file),
-      ...it.thread.flatMap((t) => t.images || []).map((im) => im.file),
-      ...(it.nodes || []).map((n, i) => (n.hasImage ? `${it.id}-t${i + 1}.png` : null))];
-    for (const f of files) if (f) rmSync(imagePath(f), { force: true });
-    save();
+      ...it.thread.flatMap((t) => t.images || []).map((im) => im.file)];
+    for (const f of files) rmSync(imagePath(f), { force: true });
+    rmSync(noteFile(it.id), { force: true });
     changed();
   }
 
-  async function undo(it) {
+  async function undo(it, left) {
     if (!it.patch) throw new Error("nothing to undo");
-    const result = await call("patch", it.patch, 60000);
+    const result = await call("patch", it.patch, { left, timeout: 60000 });
     it.reverted = true;
     it.thread.push({ from: "system", text: "Change reverted from the plugin.", at: now() });
     it.updatedAt = now();
-    save();
+    saveNote(it);
     changed();
     return result;
   }
 
-  function imageFile(it, kind) {
-    const tgt = /^t(\d+)$/.exec(kind);
+  // before / after picture of the note's target, stored as a file next to the other images
+  function snapshot(it, kind, base64) {
+    writeFileSync(imagePath(`${it.id}-${kind}.png`), Buffer.from(base64, "base64"));
+    it.updatedAt = now();
+    saveNote(it);
+    changed();
+  }
+
+  // The note enters Working (409 when no agent is free). A fresh Pending note with a target then gets,
+  // through the Figma line, the Angelo read of its first node in its agent's own read session (so it
+  // voids no other agent's sid; none for a follow-up, the agent may be applying on its last read) and
+  // its "before" picture. A read that fails is reported in readError, the claim stands.
+  async function claim(it, left) {
+    const wasPending = it.status === "pending";
+    const followUp = Boolean(it.unread);
+    setWorking(it);
+    const out = { agent: it.agent, read: null };
+    if (!wasPending || it.scope === "file" || !it.nodes?.length) return out;
+    const target = it.nodes[0].id;
+    const agent = it.agent;
+    if (!followUp) {
+      try {
+        out.read = (await call("read", { target, agent }, { agent, left, timeout: READ_MS })).angelo;
+      } catch (error) {
+        out.readError = String(error.message || error);
+      }
+    }
+    try {
+      snapshot(it, "before", (await call("export", { id: target, maxPx: 1600, agent }, { agent, left })).data);
+    } catch {}
+    return out;
+  }
+
+  // Reply + done. The layers the note's writes changed or created (its revert patch, else its
+  // targets) become the panel's "Select" offer. The "after" picture of the target follows in the
+  // background, through the Figma line: the designer sees the answer at once.
+  function finish(it, b) {
+    const patch = it.patch || {};
+    const ids = new Set(PATCH_KEYS.filter((k) => k !== "variables").flatMap((k) => (patch[k] || []).map((e) => (typeof e === "string" ? e : e?.id))));
+    it.focus = [...ids].filter(Boolean).slice(0, 500);
+    if (!it.focus.length) it.focus = (it.nodes || []).map((n) => n.id);
+    message(it, { from: "claude", text: b.text, status: "done", images: b.images });
+    const target = it.nodes?.[0]?.id || it.focus[0];
+    if (target) {
+      call("export", { id: target, maxPx: 1600, agent: it.agent }, { agent: it.agent })
+        .then(({ data }) => find(it.id) && snapshot(it, "after", data))
+        .catch(() => {});
+    }
+  }
+
+  function imageOf(it, kind) {
     const att = /^att(\d+)$/.exec(kind);
     const msg = /^m(\d+)$/.exec(kind);
     if (msg) {
@@ -377,15 +453,13 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       const a = (it.attachments || []).find((x) => x.n === Number(att[1]));
       return a ? { file: a.file, mime: a.mime } : null;
     }
-    if (tgt) return it.nodes?.[Number(tgt[1]) - 1]?.hasImage ? { file: `${it.id}-t${tgt[1]}.png`, mime: "image/png" } : null;
-    if (kind === "selection") return it.imageFile ? { file: it.imageFile, mime: "image/png" } : null;
     if (kind === "before" || kind === "after") return { file: `${it.id}-${kind}.png`, mime: "image/png" };
     return null;
   }
 
   function setConfig(b) {
     const token = String(b.figmaToken || "").trim();
-    if (token && !/^figd_[A-Za-z0-9_-]{10,200}$/.test(token)) throw Object.assign(new Error("that does not look like a Figma token (figd_…)"), { code: 400 });
+    if (token && !/^figd_[A-Za-z0-9_-]{10,200}$/.test(token)) throw bad("that does not look like a Figma token (figd_…)", 400);
     const cfg = config();
     if (token) cfg.figmaToken = token;
     else delete cfg.figmaToken;
@@ -395,12 +469,12 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
 
   async function fileComments(fileKey) {
     const token = figmaToken();
-    if (!token) throw Object.assign(new Error("no Figma token: set it in the panel (Options → Comments) or FIGMA_TOKEN"), { code: 412 });
+    if (!token) throw bad("no Figma token: set it in the panel (Options → Comments) or FIGMA_TOKEN", 412);
     const r = await fetch(`https://api.figma.com/v1/files/${encodeURIComponent(fileKey)}/comments`, {
       headers: { "X-Figma-Token": token },
       signal: AbortSignal.timeout(15000),
     });
-    if (!r.ok) throw Object.assign(new Error(`Figma API ${r.status}: ${(await r.text()).slice(0, 200)}`), { code: 502 });
+    if (!r.ok) throw bad(`Figma API ${r.status}: ${(await r.text()).slice(0, 200)}`, 502);
     const { comments = [] } = await r.json();
     const threads = new Map();
     for (const c of comments.filter((c) => !c.parent_id)) {
@@ -414,54 +488,61 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   }
 
   function answerPerm(p, b) {
-    if (!DECISIONS[p.kind].includes(b.decision)) throw Object.assign(new Error("decision: " + DECISIONS[p.kind].join("|")), { code: 400 });
-    if (p.status !== "pending") throw Object.assign(new Error("already " + p.status), { code: 409 });
+    if (!DECISIONS[p.kind].includes(b.decision)) throw bad("decision: " + DECISIONS[p.kind].join("|"), 400);
+    if (p.status !== "pending") throw bad("already " + p.status, 409);
     const answers = p.kind === "question" && b.answers && typeof b.answers === "object"
       ? Object.fromEntries(p.questions.map((q) => [q.question, String(b.answers[q.question] ?? "").slice(0, 2000)]))
       : null;
     Object.assign(p, { status: "answered", decision: b.decision, answers, feedback: b.feedback ? String(b.feedback).slice(0, 4000) : null });
-    changed();
+    // Nobody is holding this card (the ask timed out): the answer goes in the thread, where
+    // note_get and the watcher find it
+    const it = p.kind === "question" && !p.waiters && p.noteId && find(p.noteId);
+    if (it) {
+      const lines = answers ? Object.entries(answers).map(([q, a]) => `${q} → ${a}`) : [];
+      message(it, { from: "user", text: ["Answer to your questions:", ...(b.decision === "skip" ? ["(skipped: decide with the most sensible default)"] : lines)].join("\n") });
+    } else changed();
   }
 
-  // hold a request until test() returns a value, the timeout passes, or the client leaves
+  // hold a request until test() returns a value, the timeout passes, or the client leaves.
+  // `counts`: the held wait is Claude listening (presence).
   function hold(request, timeoutMs, test, counts = false) {
     return new Promise((resolve) => {
       const first = test();
       if (first) return resolve(first);
-      const w = {
-        check() {
-          const v = test();
-          if (v) done(v);
-        },
-      };
-      const timer = setTimeout(() => done(null), timeoutMs);
-      const gone = () => done(null);
-      request.on("close", gone);
-      waiters.add(w);
-      if (counts) {
-        waiting++;
-        changed();
-      }
       let over = false;
-      function done(v) {
+      const done = (value) => {
         if (over) return;
         over = true;
         clearTimeout(timer);
-        waiters.delete(w);
+        bus.off("change", check);
         request.off("close", gone);
         if (counts) {
           waiting--;
           beatAt = Date.now();
           changed();
         }
-        resolve(v);
+        resolve(value);
+      };
+      const check = () => {
+        const value = test();
+        if (value) done(value);
+      };
+      const gone = () => done(null);
+      const timer = setTimeout(done, timeoutMs, null);
+      bus.on("change", check);
+      request.on("close", gone);
+      if (counts) {
+        waiting++;
+        changed();
       }
     });
   }
 
-  // ---------- HTTP for local tools (MCP, hooks): any Origin is refused ----------
+  // ---------- HTTP for local tools (MCP, hooks, watcher): any Origin is refused ----------
   const ROUTE = /^\/(notes|permissions|presence|skills|models|comments|notes-config)(\/|$)/;
-  async function http(request, url, json, readJson) {
+
+  // `dedup(rid, run)` (the bridge's, shared with /rpc): run(left) → { status, body, notRun } once per rid
+  async function http(request, url, json, readJson, dedup) {
     if (!ROUTE.test(url.pathname)) return false;
     if (request.headers.origin !== undefined) {
       json(403, { error: "origin refused" });
@@ -469,221 +550,160 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     }
     const parts = url.pathname.split("/").filter(Boolean);
     const m = request.method;
-    const body = async () => (m === "GET" || m === "DELETE" ? {} : (await readJson(MAX_BODY)) ?? null);
-    try {
-      if (parts[0] === "presence" && m === "POST") {
-        beatAt = Date.now();
-        // a beat changes nothing the panel shows unless Claude was not listening
-        if (!lastListening) changed();
-        json(200, { ok: true });
-        return true;
+    const b = m === "POST" ? await readJson(MAX_BODY) : {};
+    if (b === null) return true;
+    // a read, a beat or a held wait is not a write: nothing to replay
+    const write = m !== "GET" && parts[0] !== "presence" && !(parts[0] === "notes" && parts[1] === "wait");
+    const run = async (left) => {
+      try {
+        return await route(request, url, parts, m, b, left);
+      } catch (error) {
+        const status = error.code >= 400 && error.code < 600 ? error.code : 500;
+        return { status, body: { error: String(error.message || error) }, notRun: true };
       }
-      if (parts[0] === "notes-config" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        setConfig(b);
-        json(200, { ok: true, comments: !!figmaToken() });
-        return true;
+    };
+    const out = write ? await dedup(request.headers["x-angelo-rid"], run) : await run(null);
+    if (out.raw) json.raw(200, out.raw.mime, out.raw.buf);
+    else json(out.status, out.body);
+    return true;
+  }
+
+  async function route(request, url, parts, m, b, left) {
+    if (parts[0] === "presence" && m === "POST") {
+      beatAt = Date.now();
+      // a beat changes nothing the panel shows unless Claude was not listening
+      if (!lastListening) changed();
+      return ok({ ok: true });
+    }
+    if (parts[0] === "notes-config" && m === "POST") {
+      setConfig(b);
+      return ok({ ok: true, comments: !!figmaToken() });
+    }
+    if (parts[0] === "skills" || parts[0] === "models") {
+      if (m === "GET") return ok(meta[parts[0]]);
+      if (parts[0] === "skills") {
+        meta.skills = (Array.isArray(b.skills) ? b.skills : []).slice(0, 200).filter((k) => k && k.name)
+          .map((k) => ({ name: str(k.name), description: str(k.description, 200) }));
+      } else {
+        meta.models = (Array.isArray(b.models) ? b.models : []).slice(0, 20).filter((x) => x && x.id && MODEL_ID.test(x.id))
+          .map((x) => ({ id: String(x.id), name: str(x.name || x.id, 60) }));
       }
-      if (parts[0] === "skills" || parts[0] === "models") {
-        if (m === "GET") {
-          json(200, db[parts[0]] || []);
-          return true;
-        }
-        const b = await body();
-        if (!b) return true;
-        if (parts[0] === "skills") {
-          db.skills = (Array.isArray(b.skills) ? b.skills : []).slice(0, 200).filter((k) => k && k.name)
-            .map((k) => ({ name: str(k.name), description: str(k.description, 200) }));
-        } else {
-          db.models = (Array.isArray(b.models) ? b.models : []).slice(0, 20).filter((x) => x && x.id && MODEL_ID.test(x.id))
-            .map((x) => ({ id: String(x.id), name: str(x.name || x.id, 60) }));
-        }
-        save();
-        changed();
-        json(200, { ok: true, count: db[parts[0]].length });
-        return true;
-      }
-      if (parts[0] === "comments" && parts.length === 2 && m === "GET") {
-        let threads = await fileComments(parts[1]);
-        if (url.searchParams.get("open") === "1") threads = threads.filter((t) => !t.resolved);
-        json(200, threads);
-        return true;
-      }
-      if (parts[0] === "permissions") {
-        prunePerms();
-        if (parts.length === 1 && m === "GET") {
-          const status = url.searchParams.get("status");
-          json(200, [...perms.values()].filter((p) => !status || p.status === status).map(publicPerm));
-          return true;
-        }
-        if (parts.length === 1 && m === "POST") {
-          const b = await body();
-          if (!b) return true;
-          const kind = DECISIONS[b.kind] ? b.kind : "permission";
-          const p = {
-            id: String(++permSeq), kind, at: Date.now(), createdAt: now(), status: "pending",
-            decision: null, answers: null, feedback: null,
-            title: str(b.title, 120), sub: str(b.sub, 300), detail: String(b.detail ?? "").slice(0, 4000), rule: str(b.rule, 200),
-            noteId: b.noteId ? str(b.noteId, 12) : null,
-            questions: kind === "question" ? cleanQuestions(b.questions) : null,
-            plan: kind === "plan" ? String(b.plan ?? "").slice(0, 20000) : null,
-          };
-          perms.set(p.id, p);
-          changed();
-          json(201, publicPerm(p));
-          return true;
-        }
-        const p = perms.get(parts[1]);
-        if (!p) {
-          json(404, { error: "not found" });
-          return true;
-        }
-        // ?wait=ms holds until the panel answers
-        if (parts.length === 2 && m === "GET") {
-          const wait = Math.min(Number(url.searchParams.get("wait")) || 0, 300000);
-          if (wait > 0) await hold(request, wait, () => p.status !== "pending" && p);
-          json(200, publicPerm(p));
-          return true;
-        }
-        if (parts.length === 2 && m === "POST") {
-          const b = await body();
-          if (!b) return true;
-          answerPerm(p, b);
-          json(200, publicPerm(p));
-          return true;
-        }
-        if (parts[2] === "expire" && m === "POST") {
-          if (p.status === "pending") p.status = "expired";
-          changed();
-          json(200, publicPerm(p));
-          return true;
-        }
-      }
-      if (parts[0] !== "notes") {
-        json(404, { error: "no route" });
-        return true;
-      }
-      // panel state for hooks: is the panel open, and which note is Claude on
-      if (parts[1] === "health" && m === "GET") {
-        const working = db.items.filter((i) => i.status === "working").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-        json(200, { ok: true, panel: panelOpen(), claude: listening(), working: working ? working.id : null, count: db.items.length, data: DATA });
-        return true;
-      }
-      // long poll: notes waiting or with an unread message, not in `seen` ({ id: updatedAt })
-      if (parts[1] === "wait" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        const seen = b.seen && typeof b.seen === "object" ? b.seen : {};
-        const timeout = Math.max(1000, Math.min(Number(b.timeout) || 45000, 600000));
-        const fresh = () => {
-          // a pending note waits here until an agent is free to take it
-          const f = db.items.filter((i) => (i.status === "pending" || i.unread) && seen[i.id] !== i.updatedAt && (i.status !== "pending" || pickAgent(i)));
-          return f.length ? f : null;
-        };
-        const got = await hold(request, timeout, fresh, true);
-        json(200, (got || []).map(publicItem));
-        return true;
-      }
+      saveMeta();
+      changed();
+      return ok({ ok: true, count: meta[parts[0]].length });
+    }
+    if (parts[0] === "comments" && parts.length === 2 && m === "GET") {
+      const threads = await fileComments(parts[1]);
+      return ok(url.searchParams.get("open") === "1" ? threads.filter((t) => !t.resolved) : threads);
+    }
+    if (parts[0] === "permissions") {
+      prunePerms();
       if (parts.length === 1 && m === "GET") {
         const status = url.searchParams.get("status");
-        const fileKey = url.searchParams.get("fileKey");
-        const unread = url.searchParams.get("unread") === "1";
-        let items = db.items;
-        if (status) items = items.filter((i) => status.split(",").includes(i.status) || (unread && i.unread));
-        if (fileKey) items = items.filter((i) => i.fileKey === fileKey);
-        json(200, items.map(publicItem));
-        return true;
+        return ok([...perms.values()].filter((p) => !status || p.status === status).map(publicPerm));
       }
       if (parts.length === 1 && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        json(201, publicItem(create(b)));
-        return true;
+        const kind = DECISIONS[b.kind] ? b.kind : "permission";
+        const p = {
+          id: String(++permSeq), kind, at: Date.now(), createdAt: now(), status: "pending",
+          decision: null, answers: null, feedback: null,
+          title: str(b.title, 120), sub: str(b.sub, 300), detail: String(b.detail ?? "").slice(0, 4000), rule: str(b.rule, 200),
+          noteId: b.noteId ? str(b.noteId, 12) : null,
+          questions: kind === "question" ? cleanQuestions(b.questions) : null,
+          plan: kind === "plan" ? String(b.plan ?? "").slice(0, 20000) : null,
+        };
+        perms.set(p.id, p);
+        changed();
+        return ok(publicPerm(p), 201);
       }
-      const it = find(parts[1]);
-      if (!it) {
-        json(404, { error: "not found" });
-        return true;
-      }
-      if (parts[2] === "image" && parts.length === 4 && m === "GET") {
-        const f = imageFile(it, parts[3]);
-        if (!f || !existsSync(imagePath(f.file))) {
-          json(404, { error: "no image" });
-          return true;
-        }
-        const buf = readFileSync(imagePath(f.file));
-        json.raw(200, f.mime, buf);
-        return true;
-      }
+      const p = perms.get(parts[1]);
+      if (!p) throw bad("not found", 404);
+      // ?wait=ms holds until the panel answers
       if (parts.length === 2 && m === "GET") {
-        json(200, { ...publicItem(it), figmaUrl: figmaUrl(it) });
-        return true;
+        const wait = Math.min(Number(url.searchParams.get("wait")) || 0, 300000);
+        if (wait > 0) {
+          p.waiters = (p.waiters || 0) + 1;
+          try {
+            await hold(request, wait, () => p.status !== "pending" && p);
+          } finally {
+            p.waiters--;
+          }
+        }
+        return ok(publicPerm(p));
       }
-      if (parts.length === 2 && m === "PATCH") {
-        const b = await body();
-        if (!b) return true;
-        setStatus(it, b);
-        json(200, publicItem(it));
-        return true;
+      if (parts.length === 2 && m === "POST") {
+        answerPerm(p, b);
+        return ok(publicPerm(p));
       }
-      if (parts.length === 2 && m === "DELETE") {
-        remove(it);
-        json(200, { ok: true });
-        return true;
-      }
-      if (parts[2] === "messages" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        message(it, b);
-        json(200, publicItem(it));
-        return true;
-      }
-      if (parts[2] === "split" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        if (it.status !== "working") throw Object.assign(new Error("split: the note is not in Working"), { code: 409 });
-        json(200, { agent: it.agent, helpers: split(it, b.parts) });
-        return true;
-      }
-      if (parts[2] === "progress" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        if (!b.text || !String(b.text).trim()) throw Object.assign(new Error("text required"), { code: 400 });
-        it.progress = [...(it.progress || []), { text: String(b.text).replace(/\s+/g, " ").trim().slice(0, 200), at: now() }].slice(-40);
-        it.updatedAt = now();
-        save();
+      if (parts[2] === "expire" && m === "POST") {
+        if (p.status === "pending") p.status = "expired";
         changed();
-        json(200, { ok: true });
-        return true;
+        return ok(publicPerm(p));
       }
-      if (parts[2] === "snapshot" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        if (!["before", "after"].includes(b.kind) || !b.image) throw Object.assign(new Error("kind (before|after) and image required"), { code: 400 });
-        writeFileSync(imagePath(`${it.id}-${b.kind}.png`), Buffer.from(b.image, "base64"));
-        it.updatedAt = now();
-        save();
-        changed();
-        json(200, { ok: true });
-        return true;
-      }
-      if (parts[2] === "patch" && m === "POST") {
-        const b = await body();
-        if (!b) return true;
-        if (!addPatch(it, b.patch, b.replace === true)) throw Object.assign(new Error(`patch needs one of: ${PATCH_KEYS.join(", ")}`), { code: 400 });
-        json(200, { ok: true });
-        return true;
-      }
-      if (parts[2] === "undo" && m === "POST") {
-        json(200, { ok: true, result: await undo(it) });
-        return true;
-      }
-      json(404, { error: "no route" });
-    } catch (error) {
-      json(error.code && error.code >= 400 && error.code < 600 ? error.code : 500, { error: String(error.message || error) });
     }
-    return true;
+    if (parts[0] !== "notes") throw bad("no route", 404);
+    // panel state for hooks: is the panel open, and which note is Claude on
+    if (parts[1] === "health" && m === "GET") {
+      const working = items.filter((i) => i.status === "working").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      return ok({ ok: true, panel: panelOpen(), claude: listening(), working: working ? working.id : null, count: items.length, data: DATA });
+    }
+    // long poll: notes waiting or with an unread message, not in `seen` ({ id: updatedAt })
+    if (parts[1] === "wait" && m === "POST") {
+      const seen = b.seen && typeof b.seen === "object" ? b.seen : {};
+      const timeout = Math.max(1000, Math.min(Number(b.timeout) || 45000, 600000));
+      const fresh = () => {
+        // a pending note waits here until an agent is free to take it
+        const f = items.filter((i) => (i.status === "pending" || i.unread) && seen[i.id] !== (i.userAt || i.updatedAt) && (i.status !== "pending" || pickAgent(i)));
+        return f.length ? f : null;
+      };
+      return ok(((await hold(request, timeout, fresh, true)) || []).map(publicItem));
+    }
+    if (parts.length === 1 && m === "GET") {
+      const status = url.searchParams.get("status");
+      const fileKey = url.searchParams.get("fileKey");
+      const unread = url.searchParams.get("unread") === "1";
+      let list = items;
+      if (status) list = list.filter((i) => status.split(",").includes(i.status) || (unread && i.unread));
+      if (fileKey) list = list.filter((i) => i.fileKey === fileKey);
+      return ok(list.map(publicItem));
+    }
+    if (parts.length === 1 && m === "POST") return ok(publicItem(create(b)), 201);
+    const it = find(parts[1]);
+    if (!it) throw bad("not found", 404);
+    if (parts[2] === "image" && parts.length === 4 && m === "GET") {
+      const f = imageOf(it, parts[3]);
+      if (!f || !existsSync(imagePath(f.file))) throw bad("no image", 404);
+      return { raw: { mime: f.mime, buf: readFileSync(imagePath(f.file)) } };
+    }
+    if (parts.length === 2 && m === "GET") return ok({ ...publicItem(it), figmaUrl: figmaUrl(it) });
+    if (parts.length === 2 && m === "DELETE") {
+      remove(it);
+      return ok({ ok: true });
+    }
+    if (parts[2] === "messages" && m === "POST") {
+      message(it, b);
+      return ok(publicItem(it));
+    }
+    if (parts[2] === "claim" && m === "POST") return ok(await claim(it, left));
+    if (parts[2] === "split" && m === "POST") {
+      if (it.status !== "working") throw bad("split: the note is not in Working", 409);
+      return ok({ agent: it.agent, helpers: split(it, b.parts) });
+    }
+    if (parts[2] === "progress" && m === "POST") {
+      needText(b);
+      it.progress = [...(it.progress || []), { text: String(b.text).replace(/\s+/g, " ").trim().slice(0, 200), at: now() }].slice(-40);
+      it.updatedAt = now();
+      saveNote(it);
+      changed();
+      return ok({ ok: true });
+    }
+    if (parts[2] === "finish" && m === "POST") {
+      needText(b);
+      finish(it, b);
+      return ok({ ok: true });
+    }
+    if (parts[2] === "undo" && m === "POST") return ok({ ok: true, result: await undo(it, left) });
+    throw bad("no route", 404);
   }
 
   // ---------- frames from the panel ----------
@@ -711,7 +731,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
         else if (f.type === "note-delete") remove(it);
         else if (f.type === "note-undo") await undo(it);
         else if (f.type === "note-img") {
-          const file = imageFile(it, String(f.kind));
+          const file = imageOf(it, String(f.kind));
           const p = file && imagePath(file.file);
           if (!p || !existsSync(p)) send({ type: "note-img", id: it.id, kind: f.kind, missing: true });
           else send({ type: "note-img", id: it.id, kind: f.kind, mime: file.mime, data: readFileSync(p).toString("base64") });
@@ -732,5 +752,30 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     return revert && addPatch(it, revert) ? "kept" : "empty";
   }
 
-  return { http, frame, push, addRevert, listening };
+  // A bridge job shown in the panel like a note (the auto-correction after a build): Working with
+  // short steps, then a closing line. Its agent is outside AGENTS, so it holds no agent slot, and
+  // it is never pending nor unread, so the watcher does not hand it to Claude.
+  function job({ title, node, fileName = null }) {
+    const it = create({ note: title, nodes: node ? [node] : [], fileName });
+    Object.assign(it, { status: "working", agent: "auto", progress: [] });
+    saveNote(it);
+    changed();
+    let open = true;
+    return {
+      step(text) {
+        if (!open || !find(it.id)) return;
+        it.progress = [...it.progress, { text: String(text).slice(0, 200), at: now() }].slice(-40);
+        it.updatedAt = now();
+        saveNote(it);
+        changed();
+      },
+      finish(text) {
+        if (!open || !find(it.id)) return;
+        open = false;
+        message(it, { from: "claude", text, status: "done" });
+      },
+    };
+  }
+
+  return { http, frame, push, addRevert, listening, job };
 }
