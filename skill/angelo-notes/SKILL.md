@@ -5,7 +5,7 @@ description: Watch and handle notes a designer leaves in the Angelo Figma panel 
 
 # angelo-notes
 
-Notes come from the Angelo panel in Figma (text, target layers, files, @mentions, options). Pick them up with two `angelo` MCP tools, change the file with angelo's write tools, reply in the panel. Inspired by Retoucher (MIT). Read the `angelo` skill first.
+Notes come from the Angelo panel in Figma (text, target layers, files, @mentions, options). Pick them up with two `angelo` MCP tools, change the file with angelo's write tools, reply in the panel. Read the `angelo` skill first.
 
 - `note_get`: no id = open notes, one line each; `id` = one note in full (thread, targets, files, options); `comments: true` adds the file's Figma comments; `wait: 280` holds for the next note.
 - `note_apply { id, ops: [...] }`: `claim`, `split`, `step`, `say`, `rewrite`, `ask`, `plan`, `finish`, run in order, one reply.

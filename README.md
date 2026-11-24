@@ -26,7 +26,7 @@ The answer was a text format first, and the tooling around it second.
 
 ### Tested at length
 
-- **128 automated checks** run the bridge, the MCP server and the plugin's write path against a simulated Figma plugin, including the security barriers, multi-agent calls and failure paths.
+- **159 automated checks** run the bridge, the MCP server and the plugin's write path against a simulated Figma plugin, including the security barriers, multi-agent calls and failure paths.
 - **19 round-trip fixtures**, 17 of them captured from real production files (their text replaced by placeholder words), must survive serialize → parse → serialize unchanged.
 - **Web to Figma was tuned on 49 live websites** (among them Apple, Stripe, Linear, Figma, Vercel, Notion, The New York Times, The Guardian, GOV.UK, Porsche, Duolingo and MoMA), through more than 650 recorded builds and 630 scored comparisons of the Figma result against the live page. The reference pages reach 97 to 99 % on the visual match score. Captures of real sites are not published here for copyright reasons; the repository ships synthetic cases and an offline corpus that CI runs on every change.
 - **Compared with the official Figma MCP server** (November 2026, same tasks on three boards of 13 to 1,917 layers): an Angelo read takes 0.1 to 0.5 s against 0.9 to 5.1 s on the remote server; on a 386-layer board it returns 3,300 tokens, where the remote design context returns 36,500 and goes over the reply limit; a font installed on the computer but missing from Figma's catalog applies through Angelo and fails remotely.
@@ -193,7 +193,7 @@ The watcher does the groundwork before the agent wakes up. The bridge holds a lo
 
 The designer can undo a note in one click, answer questions the agent asks, and approve or reject a plan before larger changes. Permission prompts and questions from Claude Code show in the panel through hooks (`bridge/hooks/`). Up to five agents can work on notes at once.
 
-The Notes workflow and panel UX are inspired by [Retoucher](https://github.com/alicorak/retoucher) by Ali Çorak (MIT).
+Notes run on the same channel as everything else: the agent gets the Angelo read of the target with the note, writes with `angelo_apply` or `local_figma_use`, and handles the whole note with two tools (`note_get`, `note_apply`).
 
 ## Web to Figma
 
@@ -252,7 +252,7 @@ Checks, none of which needs Figma:
 
 | Command | Covers |
 | --- | --- |
-| `npm run verify` | Bridge, MCP and write path against a fake plugin (128 checks) |
+| `npm run verify` | Bridge, MCP and write path against a fake plugin (159 checks) |
 | `npm run roundtrip` | Serialize → parse → serialize is stable on `tests/fixtures/` |
 | `npm run web-check` | Web-to-Figma item selection and layout on the synthetic corpus in `tests/web/` |
 | `npm run web-to-figma-check` | Failure paths of the web-to-figma orchestrator |
@@ -282,11 +282,12 @@ A map of every file, with the gotchas of plugin execution: [docs/files.md](docs/
 
 Angelo builds on the work of others:
 
-- **[Retoucher](https://github.com/alicorak/retoucher)** by Ali Çorak (MIT): the Notes feature is inspired by its features, workflow and panel UX.
 - **[CUI](https://github.com/yappologistic/CUI)** by the CUI authors (MIT): Angelo's interface and component library take their visual design from CUI, with our own adjustments, rebuilt on Angelo's tokens.
 - **[shadcn/ui kit for Figma, Community Edition](https://shadcn-ui-kit.pages.dev)** by Obra Studio BV (CC BY 4.0): reference for component structure only, extracted into `grammar/shadcn/`; no styles taken.
 - **[shadcn/ui](https://ui.shadcn.com)** by shadcn (MIT): component descriptions.
 - **[Lucide](https://lucide.dev)** (ISC, with icons derived from Feather, MIT): plugin and design system icons.
+
+The idea of designer notes picked up by an agent inside Figma comes from [Retoucher](https://github.com/alicorak/retoucher) by Ali Çorak. Angelo's Notes are written from scratch on Angelo's own channel.
 
 Full notices: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
