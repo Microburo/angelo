@@ -3,13 +3,37 @@
     "PermissionRequest": [
       {
         "matcher": "",
-        "hooks": [{ "type": "command", "command": "node \"<angelo>/bridge/hooks/permission-hook.mjs\"", "timeout": 120 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<angelo>/bridge/hooks/permission-hook.mjs\"",
+            "timeout": 120
+          }
+        ]
       }
     ],
     "PreToolUse": [
       {
         "matcher": "AskUserQuestion|ExitPlanMode",
-        "hooks": [{ "type": "command", "command": "node \"<angelo>/bridge/hooks/ask-hook.mjs\"", "timeout": 300 }]
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<angelo>/bridge/hooks/ask-hook.mjs\"",
+            "timeout": 300
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"<angelo>/bridge/hooks/stop-hook.mjs\"",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }

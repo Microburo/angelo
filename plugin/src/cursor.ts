@@ -16,15 +16,28 @@ const FRAME_MS = 16;
 // cursor jumps instead of gliding while it lasts, and glides again as soon as it stops.
 const LAG_MS = 100;
 let lagging = false;
+// One late timer only says the thread was busy (a script building its nodes): throttling is a
+// second late timer, set after the first one fired.
+let lateAt = 0;
+const mark = (started: number, late: number) => {
+  if (late <= LAG_MS) {
+    lagging = false;
+    lateAt = 0;
+  } else if (!lateAt) lateAt = Date.now();
+  else if (started >= lateAt) lagging = true;
+};
 export const throttled = () => lagging;
 export const pause = (ms: number) =>
   new Promise<void>((r) => {
     const t = Date.now();
     setTimeout(() => {
-      lagging = Date.now() - t - ms > LAG_MS;
+      mark(t, Date.now() - t - ms);
       r();
     }, ms);
   });
+// Sizes, distances and speeds are meant in screen pixels: canvas units per screen pixel
+const px = () => 1 / (figma.viewport.zoom || 1);
+const OVERLAY = /^angelo-(cursor|ring)$/;
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 
 // Multicolour angular gradient, closed loop
@@ -42,6 +55,7 @@ const lasts = new Map<string, [number, number]>();
 // that agent's next cursor
 const held = new Map<string, { stop: () => void; nodes: SceneNode[] }>();
 const HOLD_MAX_MS = 300000;
+const WANDER_PX = 280; // a held cursor's longest hop inside its zone, per axis, on screen
 // What the held cursor types in its tag while it waits (capture running in the page)
 const MUSINGS = [
   "I don't know who I am", "is this a div or a span?", "counting pixels...", "waiting for the lazy images",
@@ -82,27 +96,68 @@ export const release = (name?: string) => {
   for (const [k, h] of Array.from(held)) if (name === undefined || k === name) h.stop();
 };
 
+// Agents on a note in Working (told by the bridge through the panel): their held cursor stays over
+// its zone until the note is no longer Working, whatever its own time limit
+const TASK_HOLD_MS = 30 * 60 * 1000;
+const tasks = new Set<string>();
+// when each agent's note left Working: the exec carrying the finish may hold its cursor just after
+const leftAt = new Map<string, number>();
+const ENDED_MS = 5000;
+// Claude's turn ended: its cursor goes, unless the agent is still on a note in Working
+export const releaseIdle = (name = "main") => {
+  if (!tasks.has(name)) release(name);
+};
+export const setTasks = (agents: unknown) => {
+  const now = new Set(Array.isArray(agents) ? agents.filter((a): a is string => typeof a === "string") : []);
+  for (const name of Array.from(tasks)) {
+    if (now.has(name)) continue;
+    // no held cursor yet: the exec carrying the finish is still in its closing pass, its hold
+    // reads this when it begins
+    if (held.has(name)) release(name);
+    else leftAt.set(name, Date.now());
+  }
+  now.forEach((a) => leftAt.delete(a));
+  tasks.clear();
+  now.forEach((a) => tasks.add(a));
+};
+
 export interface Ring {
   // Outlines the node (eased), or hides when null
   follow: (target: SceneNode | null) => void;
   // Outlives the exec (left out of its cleanup); returns its nodes
   keep: () => SceneNode[];
+  // Bounds of the node it outlines (absolute), null when none
+  zone: () => Rect | null;
   done: () => void;
 }
 
 // Animated gradient outline around the node being worked on. Its own setTimeout
 // loop advances whenever the script yields (cursor moves, pauses, awaits).
 // Keeps the overlay (ring, cursor) above frames created after it on the page; moves nothing
-// while it is already on top.
+// while only other overlays are above it (two agents' cursors would swap places on every tick).
 function raise(nodes: SceneNode[]) {
   const page = figma.currentPage;
-  const top = page.children.slice(-nodes.length);
-  if (nodes.every((n, i) => top[i] === n)) return;
+  const kids = page.children;
+  let left = nodes.length;
+  let covered = false;
+  for (let i = kids.length - 1; i >= 0 && left > 0 && !covered; i--) {
+    if (nodes.indexOf(kids[i]) >= 0) left--;
+    else covered = !OVERLAY.test(kids[i].name);
+  }
+  if (!covered) return;
   for (const n of nodes) if (!n.removed && n.parent === page) page.appendChild(n);
 }
 
+// Overlays nobody animates any more (plugin closed or reloaded while a cursor was held)
+export function sweep() {
+  const kept = new Set<SceneNode>();
+  held.forEach((h) => h.nodes.forEach((n) => kept.add(n)));
+  for (const n of figma.currentPage.children.slice()) if (OVERLAY.test(n.name) && !kept.has(n)) n.remove();
+}
+
 // `progress` = the cursor's glide progress (0 → 1): the ring travels with the cursor instead of ahead of it.
-export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress?: () => number): Ring {
+// `each` runs on every tick (the cursor keeps its size on screen with it).
+export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress?: () => number, each?: () => void): Ring {
   const make = (blur: number, opacity: number) => {
     const r = figma.createRectangle();
     figma.currentPage.appendChild(r);
@@ -166,7 +221,8 @@ export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress
   };
   const tick = () => {
     if (stopped || line.removed) return;
-    if (due) lagging = Date.now() - due > LAG_MS;
+    if (due) mark(due - TICK_MS, Date.now() - due);
+    if (each) each();
     draw();
     due = Date.now() + TICK_MS;
     setTimeout(tick, TICK_MS);
@@ -185,6 +241,7 @@ export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress
       for (const r of rings) live.delete(r);
       return rings.slice();
     },
+    zone: () => (target && !target.removed ? target.absoluteBoundingBox : null),
     done: () => {
       stopped = true;
       for (const r of rings) {
@@ -232,7 +289,7 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
   // other agent holds is an orphan.
   const kept = new Set<SceneNode>();
   held.forEach((h) => h.nodes.forEach((n) => kept.add(n)));
-  for (const n of figma.currentPage.children.slice()) if (/^angelo-(cursor|ring)$/.test(n.name) && !live.has(n) && !kept.has(n)) n.remove();
+  for (const n of figma.currentPage.children.slice()) if (OVERLAY.test(n.name) && !live.has(n) && !kept.has(n)) n.remove();
   const font = { family: "Inter", style: "Semi Bold" };
   await loadFont(font);
 
@@ -277,17 +334,31 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
   const seen = last && last[0] >= vb.x && last[0] <= vb.x + vb.width && last[1] >= vb.y && last[1] <= vb.y + vb.height;
   [node.x, node.y] = seen && last ? last : [vb.x + vb.width / 2, vb.y + vb.height / 2];
 
+  // Same size on screen at any zoom, like the ring's stroke (at 10 % the tag was 1 px high)
+  let scale = 1;
+  const fit = () => {
+    if (node.removed) return;
+    const want = Math.max(0.25, Math.min(64, px()));
+    if (Math.abs(want / scale - 1) < 0.02) return;
+    try {
+      node.rescale(want / scale);
+      scale = want;
+    } catch {}
+  };
+  fit();
+
   // Points at the element itself: small ones in their centre, texts at the start of
   // their first line, larger ones just inside their top-left corner
   const pointIn = (n: SceneNode): [number, number] => {
     const b = n.absoluteBoundingBox || { x: n.x, y: n.y, width: n.width, height: n.height };
-    const j = () => rand(-2, 2);
-    if (b.width <= 64 && b.height <= 64) return [b.x + b.width / 2 + j(), b.y + b.height / 2 + j()];
+    const u = px();
+    const j = () => rand(-2, 2) * u;
+    if (b.width <= 64 * u && b.height <= 64 * u) return [b.x + b.width / 2 + j(), b.y + b.height / 2 + j()];
     if (n.type === "TEXT") {
       const fs = typeof n.fontSize === "number" ? n.fontSize : 16;
-      return [b.x + Math.min(6, b.width / 4) + j(), b.y + Math.min(b.height / 2, fs * 0.6) + j()];
+      return [b.x + Math.min(6 * u, b.width / 4) + j(), b.y + Math.min(b.height / 2, fs * 0.6) + j()];
     }
-    return [b.x + Math.min(16, b.width / 4) + j(), b.y + Math.min(16, b.height / 4) + j()];
+    return [b.x + Math.min(16 * u, b.width / 4) + j(), b.y + Math.min(16 * u, b.height / 4) + j()];
   };
 
   // Glide progress of the current move, read by the ring
@@ -307,26 +378,31 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
     const y0 = node.y;
     const dx = x - x0;
     const dy = y - y0;
-    const d = Math.hypot(dx, dy);
+    // screen distance: the same glide at any zoom
+    const d = Math.hypot(dx, dy) / px();
     if (d < 1 || lagging) {
       node.x = x;
       node.y = y;
       glide = 1;
       return;
     }
-    const ms = Math.min(maxMs, (160 + 120 * Math.log2(1 + d / 30)) * rand(0.85, 1.2));
+    const ms = Math.max(1, Math.min(maxMs, (160 + 120 * Math.log2(1 + d / 30)) * rand(0.85, 1.2)));
     const bend = rand(0.03, 0.1) * (Math.random() < 0.5 ? -1 : 1);
     const cx = x0 + dx * rand(0.3, 0.6) - dy * bend;
     const cy = y0 + dy * rand(0.3, 0.6) + dx * bend;
-    const steps = Math.max(2, Math.round(ms / FRAME_MS));
-    for (let i = 1; i <= steps; i++) {
+    // Paced by the clock, not by frames: a timer that fires late (16 ms asked, 50–100 ms got while
+    // a script builds) skips ahead on the path instead of stretching the glide
+    const t0 = Date.now();
+    for (;;) {
       if (node.removed) return;
-      const k = i === steps ? 1 : ease(i / steps);
+      const p = Math.min(1, (Date.now() - t0) / ms);
+      const k = p === 1 ? 1 : ease(p);
       glide = k;
       const u = 1 - k;
-      const tremor = u * 0.8;
+      const tremor = u * 0.8 * px();
       node.x = u * u * x0 + 2 * u * k * cx + k * k * x + rand(-tremor, tremor);
       node.y = u * u * y0 + 2 * u * k * cy + k * k * y + rand(-tremor, tremor);
+      if (p === 1) return;
       await pause(FRAME_MS);
       // timers turned slow mid-glide: land now, the remaining frames would cost up to 1 s each
       if (lagging && !node.removed) {
@@ -343,18 +419,19 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
     const bx = node.x;
     const by = node.y;
     const end = Date.now() + ms;
-    let px = 0;
-    let py = 0;
+    let ox = 0;
+    let oy = 0;
     while (Date.now() < end && !node.removed && !lagging) {
-      px = Math.max(-3, Math.min(3, px + rand(-0.6, 0.6)));
-      py = Math.max(-3, Math.min(3, py + rand(-0.6, 0.6)));
-      node.x = bx + px;
-      node.y = by + py;
+      const u = px();
+      ox = Math.max(-3, Math.min(3, ox + rand(-0.6, 0.6)));
+      oy = Math.max(-3, Math.min(3, oy + rand(-0.6, 0.6)));
+      node.x = bx + ox * u;
+      node.y = by + oy * u;
       await pause(40);
     }
   };
 
-  const ring = makeRing(live, [node], () => glide);
+  const ring = makeRing(live, [node], () => glide, fit);
 
   const stage = async (o: StageOptions) => {
     const f = figma.createFrame();
@@ -404,15 +481,45 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
     if (!node.removed) node.remove();
   };
 
+  // A point inside the ring's zone, on screen: where a held cursor goes next (null: stay put)
+  const spot = (): [number, number] | null => {
+    const z = ring.zone();
+    if (!z) return null;
+    const vb = figma.viewport.bounds;
+    const u = px();
+    // the tag hangs right of and below the arrow: kept on screen too
+    const x0 = Math.max(z.x, vb.x);
+    const y0 = Math.max(z.y, vb.y);
+    const x1 = Math.min(z.x + z.width, vb.x + vb.width - 80 * u);
+    const y1 = Math.min(z.y + z.height, vb.y + vb.height - 48 * u);
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w < 24 * u || h < 24 * u) return null;
+    const ix = Math.min(24 * u, w * 0.1);
+    const iy = Math.min(24 * u, h * 0.1);
+    // a hand at work moves on by a few hundred pixels: it does not cross a whole page every time
+    const near = (lo: number, hi: number, at: number) => {
+      const a = Math.max(lo, at - WANDER_PX * u);
+      const b = Math.min(hi, at + WANDER_PX * u);
+      return a < b ? rand(a, b) : rand(lo, hi);
+    };
+    return [near(x0 + ix, x1 - ix, node.x), near(y0 + iy, y1 - iy, node.y)];
+  };
+
   const hold = (maxMs = HOLD_MAX_MS, muse = true) => {
     held.get(name)?.stop();
     live.delete(node);
     const nodes = [node as SceneNode, ...ring.keep()];
-    const bx = node.x;
-    const by = node.y;
-    const end = Date.now() + maxMs;
-    let px = 0;
-    let py = 0;
+    // works over the zone: rests with a slight drift, then glides to another spot of it
+    let bx = node.x;
+    let by = node.y;
+    let move: { x0: number; y0: number; x: number; y: number; cx: number; cy: number; t0: number; ms: number } | null = null;
+    let next = Date.now() + rand(700, 1600);
+    let mused = 0;
+    const start = Date.now();
+    const end = start + maxMs;
+    let ox = 0;
+    let oy = 0;
     let on = true;
     // typed one letter at a time, kept a moment, then the next one (shuffled, none twice in a row)
     const queue: string[] = [];
@@ -439,12 +546,62 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
     };
     const drift = () => {
       if (!on || node.removed) return;
-      if (Date.now() > end) return stop();
-      if (muse) musing();
-      px = Math.max(-3, Math.min(3, px + rand(-0.6, 0.6)));
-      py = Math.max(-3, Math.min(3, py + rand(-0.6, 0.6)));
-      node.x = bx + px;
-      node.y = by + py;
+      const now = Date.now();
+      if (now > end && !(tasks.has(name) && now < start + TASK_HOLD_MS)) return stop();
+      // its note is done (the finish may arrive before or after this hold began)
+      const left = leftAt.get(name);
+      if (left && !tasks.has(name)) {
+        // read once: the agent's next call, a moment later, lingers as usual
+        leftAt.delete(name);
+        if (left > start - ENDED_MS) return stop();
+      }
+      if (muse && now - mused >= 40) {
+        mused = now;
+        musing();
+      }
+      if (move) {
+        // paced by the clock, like to()
+        const p = lagging ? 1 : Math.min(1, (now - move.t0) / move.ms);
+        const k = p === 1 ? 1 : ease(p);
+        const u = 1 - k;
+        node.x = u * u * move.x0 + 2 * u * k * move.cx + k * k * move.x;
+        node.y = u * u * move.y0 + 2 * u * k * move.cy + k * k * move.y;
+        if (k === 1) {
+          bx = move.x;
+          by = move.y;
+          ox = 0;
+          oy = 0;
+          move = null;
+          next = now + rand(900, 2400);
+        }
+        setTimeout(drift, move ? FRAME_MS : 40);
+        return;
+      }
+      if (now > next) {
+        const p = spot();
+        next = now + rand(900, 2400);
+        if (p) {
+          const [x, y] = p;
+          if (lagging) {
+            // throttled timers: one jump, no frames
+            bx = x;
+            by = y;
+          } else {
+            const dx = x - node.x;
+            const dy = y - node.y;
+            const d = Math.hypot(dx, dy) / px();
+            const ms = Math.min(1100, 260 + 140 * Math.log2(1 + d / 30)) * rand(0.85, 1.2);
+            const bend = rand(0.04, 0.12) * (Math.random() < 0.5 ? -1 : 1);
+            move = { x0: node.x, y0: node.y, x, y, cx: node.x + dx * rand(0.3, 0.6) - dy * bend, cy: node.y + dy * rand(0.3, 0.6) + dx * bend, t0: now, ms };
+            setTimeout(drift, FRAME_MS);
+            return;
+          }
+        }
+      }
+      ox = Math.max(-3, Math.min(3, ox + rand(-0.6, 0.6)));
+      oy = Math.max(-3, Math.min(3, oy + rand(-0.6, 0.6)));
+      node.x = bx + ox * px();
+      node.y = by + oy * px();
       setTimeout(drift, 40);
     };
     const stop = () => {

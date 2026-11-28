@@ -7,7 +7,7 @@
 
 import { adapt, readBrand } from "./adapt";
 import { AutoCursor, autoCursor } from "./autocursor";
-import { makeCursor, pause, release } from "./cursor";
+import { makeCursor, pause, release, releaseIdle } from "./cursor";
 import { loadFont } from "./fonts";
 import { icon } from "./icons";
 import { kit } from "./kit";
@@ -204,6 +204,8 @@ const makeH = (
   },
   // Removes a held cursor (a job that ends without a next cursor)
   release,
+  // Same, unless that agent is on a note in Working (Claude's turn ended)
+  releaseIdle,
 
   // PNG of the node, returned as an image in the MCP response.
   // Default scale keeps the longest side under SHOT_MAX_DIM.

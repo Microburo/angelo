@@ -42,6 +42,8 @@ function frame(f: any): boolean {
   if (f.type === "notes") {
     S.allItems = Array.isArray(f.items) ? f.items : [];
     S.perms = Array.isArray(f.perms) ? f.perms : [];
+    // agents on a note in Working: the main thread keeps their cursor up until it is done
+    post({ type: "tasks", agents: Array.isArray(f.tasks) ? f.tasks : [] });
     const meta = f.meta || {};
     renderPerms();
     setOnline(true, !!meta.claude);

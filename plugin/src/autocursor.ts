@@ -10,19 +10,30 @@
 
 import { Cursor, makeCursor, pause, throttled } from "./cursor";
 
-// Few nodes → precise (glide + dwell on each) · beyond PRECISE_MAX → bulk (quick hops, ring follows)
+// Few nodes → precise (glide + dwell on each) · beyond PRECISE_MAX → bulk: the sections the changes
+// belong to (children of a top-level frame), each shown once like a precise node. Hopping over the
+// last leaves changed (40 ms each, no dwell) showed a 64-text edit as a 0.8 s flicker.
 const PRECISE_MAX = 12;
 const STEP_MS = 160; // precise: glide per node
-const HOP_MS = 40; // bulk: glide per node
+const HOP_MS = 40; // rush: shortest glide
 const DWELL_MS = 70; // stays on each node so the ring is seen around it
+const SECTION_DWELL_MS = 260; // bulk: a section is larger, the ring needs longer to settle around it
+const SECTION_MAX = 8; // bulk: sections shown per job (first ones seen)
 const QUEUE_MAX = 10; // pending nodes kept (latest win)
 const DRAIN_MS = 2000; // closing pass budget, well under the 30 s exec timeout
+const DRAIN_SECTIONS_MS = 3000; // same in bulk: up to SECTION_MAX sections, each long enough to be seen
+// The closing pass runs after the reply and is cut short as soon as a request waits (hurry): it
+// shows fewer nodes, each long enough to follow, rather than all of them in a flicker
+const DRAIN_KEEP = 6; // precise: nodes shown by the closing pass (latest win)
+const DRAIN_GLIDE_MS = 420; // closing pass: longest glide per node (the cursor's own pace below that)
+const DRAIN_DWELL_MS = 280; // closing pass: longest rest per node
 const RUSH_MS = 600; // same, once another request is waiting behind the closing pass
+const RUSH_KEEP = 3; // nodes shown in that time (latest win)
 const VISIT_MS = 3000; // apply: past this, the ring jumps from node to node
 const REST_MS = 225; // stays on the last node before leaving
-// Then waits there, idling, until the agent's next call takes it over (the model thinks between
-// calls: removed at once, the cursor vanished ~2 s after reaching its target)
-export const LINGER_MS = 5000;
+// Then stays, working over the ring's zone, until the agent's next call takes it over or its note
+// is finished (the model thinks between calls, often longer than a few seconds)
+export const LINGER_MS = 90000;
 const SETTLE_MS = 150; // nodechange events come in batches ~100 ms after the write
 
 // Properties that change as a consequence of layout, not of the script's intent
@@ -57,6 +68,16 @@ const visibleOf = (n: SceneNode): SceneNode | null => {
   return best;
 };
 
+// The child of a top-level frame that holds n (n itself when it is top-level or one level below)
+const sectionOf = (n: SceneNode): SceneNode => {
+  let s = n;
+  for (let p = n.parent; p && p.type !== "PAGE" && p.type !== "DOCUMENT"; p = p.parent) {
+    if (p.parent && p.parent.type === "PAGE") return s;
+    s = p as SceneNode;
+  }
+  return s;
+};
+
 // listen: exec (unknown targets, nodechange) · false: apply (visit per target, `expected` known up front)
 // name: the agent shown on the cursor (main or a helper)
 export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCursor {
@@ -69,29 +90,57 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
   let off = false;
   let pumping: Promise<void> | null = null;
   let draining = false;
+  let drainEnd = 0;
   let rushEnd = 0;
+  // batches of changes received (finish waits for the one its last writes produce)
+  let batches = 0;
   const t0 = Date.now();
   // exec: switches to bulk once more distinct nodes than PRECISE_MAX have changed
   const seen = new Set<string>();
   const bulk = () => expected > PRECISE_MAX || seen.size > PRECISE_MAX;
+  // bulk: sections queued so far (each shown once), and whether the queue was converted to them
+  const sections = new Set<SceneNode>();
+  let sectioned = false;
+  const addSection = (v: SceneNode) => {
+    const s = visibleOf(sectionOf(v)) || v;
+    if (sections.has(s) || sections.size >= SECTION_MAX) return false;
+    sections.add(s);
+    queue.push(s);
+    return true;
+  };
+  // past PRECISE_MAX: the nodes still queued give way to their sections
+  const toBulk = () => {
+    if (sectioned || !bulk()) return;
+    sectioned = true;
+    for (const v of queue.splice(0)) addSection(v);
+  };
+  // the node the cursor is on: a change on it again (a rename and back, a style then a fill)
+  // does not glide in place and dwell a second time
+  let current: SceneNode | null = null;
 
   const show = async (n: SceneNode, maxMs: number, dwell: number) => {
     if (!cursor || n.removed) return;
+    current = n;
     cursor.ring.follow(n);
     await cursor.to(n, maxMs);
-    if (dwell) await cursor.idle(dwell);
+    // in short beats: a request that starts waiting cuts the rest short
+    const end = Date.now() + dwell;
+    while (cursor && !cursor.node.removed && !rushEnd && !throttled() && Date.now() < end) await cursor.idle(Math.min(80, end - Date.now()));
   };
 
   const pump = async () => {
     while (queue.length && cursor && !off) {
+      if (rushEnd && queue.length > RUSH_KEEP) queue.splice(0, queue.length - RUSH_KEEP);
       const n = queue.shift()!;
-      if (bulk()) await show(n, HOP_MS, 0);
+      if (n === current) continue;
+      const dwell = sectioned ? SECTION_DWELL_MS : DWELL_MS;
       // what is left of the rush budget, shared between the nodes still to show
-      else if (rushEnd) await show(n, Math.max(HOP_MS, Math.min(STEP_MS, (rushEnd - Date.now()) / (queue.length + 1))), 0);
-      else if (!draining) await show(n, STEP_MS, DWELL_MS);
+      if (rushEnd) await show(n, Math.max(HOP_MS, Math.min(STEP_MS, (rushEnd - Date.now()) / (queue.length + 1))), 0);
+      else if (!draining) await show(n, STEP_MS, dwell);
       else {
-        const each = DRAIN_MS / (queue.length + 1);
-        await show(n, Math.max(120, Math.min(STEP_MS, each * 0.7)), each > 300 ? DWELL_MS : 0);
+        // what is left of the drain budget, shared the same way: 60 % gliding, 40 % resting
+        const each = Math.max(0, drainEnd - Date.now()) / (queue.length + 1);
+        await show(n, Math.max(STEP_MS, Math.min(DRAIN_GLIDE_MS, each * 0.6)), Math.max(dwell, Math.min(DRAIN_DWELL_MS, each * 0.4)));
       }
     }
   };
@@ -122,6 +171,7 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
 
   const onChange = (e: NodeChangeEvent) => {
     if (off) return;
+    batches++;
     let added = false;
     for (const ch of e.nodeChanges) {
       if (ch.type === "DELETE" || ch.origin !== "LOCAL" || ch.node.removed) continue;
@@ -134,8 +184,12 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
         continue;
       }
       seen.add(n.id);
-      push(queue, v);
-      added = true;
+      toBulk();
+      if (sectioned) added = addSection(v) || added;
+      else {
+        push(queue, v);
+        added = true;
+      }
     }
     if (added) ensure().then(kick);
   };
@@ -176,25 +230,48 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
       if (!v) return;
       await ensure();
       if (!cursor) return;
-      if (Date.now() - t0 > VISIT_MS) cursor.ring.follow(v);
-      else if (bulk()) await show(v, HOP_MS, 0);
-      else await show(v, STEP_MS, DWELL_MS);
+      const late = Date.now() - t0 > VISIT_MS;
+      if (!bulk()) {
+        if (late) cursor.ring.follow(v);
+        else if (v !== current) await show(v, STEP_MS, DWELL_MS);
+      } else {
+        // bulk: the target's section, the first time one of its nodes changes (late: the ring
+        // jumps to it, it does not start hopping over the leaves)
+        const s = visibleOf(sectionOf(v)) || v;
+        if (sections.has(s)) return;
+        if (late) {
+          sections.add(s);
+          cursor.ring.follow(s);
+        } else if (sections.size < SECTION_MAX) {
+          sections.add(s);
+          await show(s, STEP_MS, SECTION_DWELL_MS);
+        }
+      }
     },
     point: (n) => {
       if (off || !n || !("visible" in n) || isCursorNode(n)) return;
       const v = visibleOf(n as SceneNode);
       if (!v) return;
       seen.add(n.id);
-      push(queue, v);
+      toBulk();
+      if (sectioned) {
+        if (!addSection(v)) return;
+      } else push(queue, v);
       ensure().then(kick);
     },
     yieldTo: () => close(),
     finish: async () => {
       if (off) return;
+      // the script is over: what its last batch brings is already shown at the closing pace
+      draining = true;
+      drainEnd = Date.now() + DRAIN_MS;
       if (listening) {
-        // The last changes reach the listener only once the script has yielded, in batches
+        // The last changes reach the listener only once the script has yielded, in batches: wait
+        // for the one that follows the script's end, cursor already shown or not (a script that
+        // fetched a frame, then built inside it, showed the frame and never what it built)
         const t = Date.now();
-        while (!cursor && !starting && !queue.length && !reflow.length && Date.now() - t < SETTLE_MS) await pause(16);
+        const had = batches;
+        while (batches === had && Date.now() - t < SETTLE_MS) await pause(16);
         // One more beat for the rest of the batch, only when a change was seen: a timer
         // costs up to 1 s in Figma, and a read-only script has nothing left to wait for
         // (throttled timers: the wait above was a full beat already, the batch is in)
@@ -205,8 +282,11 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
         if (queue.length) await ensure();
       }
       if (!cursor) return close();
-      draining = true;
-      const end = Date.now() + DRAIN_MS + 1500;
+      // precise: the latest nodes, the script's last gestures (sections are capped already)
+      if (!sectioned && queue.length > DRAIN_KEEP) queue.splice(0, queue.length - DRAIN_KEEP);
+      const budget = sectioned ? DRAIN_SECTIONS_MS : DRAIN_MS;
+      drainEnd = Date.now() + budget;
+      const end = drainEnd + 1500;
       while ((pumping || queue.length) && Date.now() < end && !off) {
         kick();
         await pause(30);

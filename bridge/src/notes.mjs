@@ -197,6 +197,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       items: items.map(panelItem),
       perms: [...perms.values()].filter((p) => p.status === "pending").map(publicPerm),
       meta: panelMeta(),
+      tasks: [...busyAgents()],
     });
   }
 

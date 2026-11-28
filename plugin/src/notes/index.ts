@@ -1,6 +1,7 @@
 // Notes panel, main-thread entry: wiring (quick action, selection events), UI message dispatch, rpc `export`.
 
 import { nodeOrNull } from "../lookup";
+import { setTasks } from "../cursor";
 import { exportPng } from "../exec";
 import { bus, send, Post } from "./bus";
 import { focus, loadSavedKey, pushContext, pushSelection, saveKey, targetsFromSelection } from "./context";
@@ -68,6 +69,9 @@ export function initNotes(post: Post, sizeTo: (w: number, h: number) => void): v
 /** UI → main messages of the notes panel. */
 export async function onNotesMessage(msg: Record<string, any>): Promise<void> {
   switch (msg.type) {
+    case "tasks":
+      setTasks(msg.agents);
+      return;
     case "ready": {
       await loadSavedKey();
       const values = await Promise.all(PREF_KEYS.map((key) => figma.clientStorage.getAsync("notes." + key)));

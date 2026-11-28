@@ -5,6 +5,7 @@
 // and relays frames both ways.
 
 import { pointAt } from "./autocursor";
+import { release, sweep } from "./cursor";
 import { afterward, runExec, settled } from "./exec";
 import { nodeOf } from "./lookup";
 import { exportForRpc, initNotes, onNotesMessage } from "./notes";
@@ -345,6 +346,10 @@ const onChange = (): void => {
 };
 figma.on("selectionchange", onChange);
 figma.on("currentpagechange", onChange);
+// A cursor held between calls is a node of the file: none is left behind when the plugin closes,
+// and one left by a plugin killed without notice goes at the next launch
+figma.on("close", () => release());
+sweep();
 initNotes(post, (w, h) => resizeTo(w, h, "top"));
 
 postSelection();
