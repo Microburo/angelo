@@ -5,7 +5,7 @@ Builds the validated V1 (2026-11-06) in any Figma file where the Angelo plugin i
 ## Rebuild elsewhere
 
 1. Open the target Figma file, run Plugins → Development → Angelo. Fonts active: Inter (Regular, Medium) — FontZero if missing.
-2. `node tools/mini-ds/run.mjs build` — steps 00 → 09. **00-reset wipes the file's local variables and styles** and empties (or creates) the V1 pages "📐 Design system" (board) and "💊 Components" (masters frame): blank file only — it refuses a file that already has variables unless `--wipe` is passed (which also redraws the plugin's "👻 lucide-icons" page). Icons are drawn at stroke 1.5 (`ICON` in `prelude.js`).
+2. `node tools/mini-ds/run.mjs build` — steps 00 → 09. **00-reset wipes the file's local variables and styles** and empties (or creates) the V1 pages "📐 Design system" (board) and "💊 Components" (masters frame): blank file only — it refuses a file that already has variables unless `--wipe` is passed (which also redraws the plugin's "👻 lucide-icons" page). Icons are drawn at stroke 1.5 (`ICON` in `prelude.js`). Step `40-lucide` (before `09-check`, both flavors) then draws the whole Lucide set (2322, names read from `node_modules/lucide-static`) on "👻 lucide-icons", alphabetical, bound to `icon/default`, pasted from the outlines baked in `assets/lucide-1.5.json` (one SVG per part under the 1 MB exec cap: 4 runs, ~12 s for the set); names newer than the bake are drawn by `H.icon` in slices of `LUCIDE_BUDGET` ms (env, default 15000), rerun while the step returns `{ more: true }`; sheet auto-layout off while adding (each relayout slowed the slices 880 → 340 icons). New Lucide version or another stroke → `node tools/mini-ds/lucide-bake.mjs [stroke]` in a file holding the full drawn set.
 3. `node tools/mini-ds/fingerprint.mjs compare` — must print `identical to reference/v1.json`. Any line = a delta to fix in the steps, then rebuild.
 
 Before any build: `figma.root.name` must be the blank target ("Untitled"); the original V1 file "Figma domain syntax language" is never wiped, only patched in place.
@@ -13,7 +13,7 @@ Before any build: `figma.root.name` must be the blank target ("Untitled"); the o
 ## Files
 
 - `prelude.js` — shared helpers, element order (`ELEMENTS`), card layout
-- `steps/00–09` — full build; `steps/10–18` — in-place patches applied to the original page (already folded into 00–09, never run on a rebuild)
+- `steps/00–09` + `40-lucide` — full build; `lucide-bake.mjs` → `assets/lucide-1.5.json` (outlined Lucide set read back from Figma); `steps/10–18` — in-place patches applied to the original page (already folded into 00–09, never run on a rebuild)
 - `assets/avatar.jpg` — Avatar photo, injected by `run.mjs`; `export-assets.mjs` re-exports it from Figma
 - `reference/v1.json` — id-free fingerprint of V1 (variables, styles, element frames, masters, instance overrides); `fingerprint.mjs save` only when a new version is validated
 

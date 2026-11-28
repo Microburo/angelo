@@ -30,12 +30,37 @@ async function setAll(id: string, nodeIds: string[], markdown: string | null): P
   }
 }
 
+// findAll throws on the whole page when one layer has a node type the plugin API does not know
+// (e.g. a detached slot); this walk skips the unreadable branch instead.
+function safeFindAll(root: BaseNode & ChildrenMixin, pred: (n: SceneNode) => boolean): SceneNode[] {
+  try {
+    return root.findAll(pred);
+  } catch {}
+  const out: SceneNode[] = [];
+  const walk = (n: BaseNode) => {
+    let kids: readonly SceneNode[];
+    try {
+      kids = "children" in n ? (n as ChildrenMixin).children : [];
+    } catch {
+      return; // unknown child type
+    }
+    for (const k of kids) {
+      try {
+        if (pred(k)) out.push(k);
+      } catch {}
+      walk(k);
+    }
+  };
+  walk(root);
+  return out;
+}
+
 // A note's marker travels with its layer when the layer is duplicated: removal sweeps the page,
 // not only the note's targets, so no copy keeps it.
 function sweep(ids: Set<string>): void {
   if (!ids.size) return;
   const swept = (a: Annotation) => ids.has(markerId(a) as string);
-  for (const n of figma.currentPage.findAll((n) => "annotations" in n && (n as any).annotations.some(swept))) {
+  for (const n of safeFindAll(figma.currentPage, (n) => "annotations" in n && (n as any).annotations.some(swept))) {
     try {
       const target = n as SceneNode & AnnotationsMixin;
       target.annotations = target.annotations.filter((a) => !swept(a));

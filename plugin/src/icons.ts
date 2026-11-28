@@ -100,7 +100,8 @@ const draw = (name: string, inner: string, page: PageNode, stroke: number, token
 // `stroke` (Lucide default 2) only applies when the component is drawn; an existing one is reused as is.
 export async function icon(name: string, opts: { stroke?: number } = {}): Promise<ComponentNode | null> {
   const hit = known.get(name);
-  if (hit && !hit.removed) return hit;
+  // a deleted component stays reachable with removed:false and no parent: not a hit
+  if (hit && !hit.removed && hit.parent) return hit;
   const page = await iconPage();
   scan(page);
   const again = known.get(name);
