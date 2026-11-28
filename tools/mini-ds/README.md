@@ -1,6 +1,7 @@
 # mini-ds — reproducible mini design system (V1)
 
 Builds the validated V1 (2026-11-06) in any Figma file where the Angelo plugin is open.
+This is Angelo's single design system: CUI components are ported into it (steps-cui + `PORTED`), never kept as a second DS.
 
 ## Rebuild elsewhere
 

@@ -303,6 +303,7 @@ const ELEMENTS = [
   "Accordion", "Reorderable list", "Table", "Data grid and filter bar", "Property inspector",
   "Kanban board", "Chat", "Comments", "Presence, counter and ticker",
   "Control tiles", "Agent plan and status", "Composer and model picker",
+  "Grouped toolbar", "Format bar", "Live cursors", "Canvas controls", "Result card", "Selection bar", "Node editor", "Dependency graph",
 ];
 // cui flavor: one board row per tier, interface foundations first, then elements from simple to composed
 let TIERS = null;
@@ -334,6 +335,7 @@ if (CUI) {
     ["Popover", "Hover card", "Confirm popover", "Dialog", "Expandable text and card"],
     ["Accordion", "Reorderable list", "Table", "Data grid and filter bar", "Property inspector"],
     ["Kanban board", "Chat", "Comments", "Presence, counter and ticker", "Agent plan and status", "Composer and model picker"],
+    ["Grouped toolbar", "Format bar", "Live cursors", "Canvas controls", "Result card", "Selection bar", "Node editor", "Dependency graph"],
   ];
 }
 const elements = () => figma.currentPage.children.filter((n) => n.getPluginData(ELEMENT));

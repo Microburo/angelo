@@ -19,7 +19,7 @@ const rpc = makeRpc(file);
 const BUILD = ["00-reset", "01-tokens", "02-colors", "03-type", "04-foundations", "05-actions", "06-inputs", "07-selection", "08-display", "40-lucide", "09-check"];
 // cui flavor: CUI component library looks (yappologistic/CUI) on our tokens, plus the components V1 lacks
 // v1: CUI steps ported into V1 (green dots on the CUI board), shared source in steps-cui/ unless steps/ has its own
-const PORTED = ["20-controls", "21-feedback", "22-menus", "23-actions", "24-inputs", "25-pickers", "26-navigation", "27-overlays", "28-data", "30-planning", "31-motion", "32-ai"];
+const PORTED = ["20-controls", "21-feedback", "22-menus", "23-actions", "24-inputs", "25-pickers", "26-navigation", "27-overlays", "28-data", "30-planning", "31-motion", "32-ai", "38-bars", "39-canvas", "41-node-editor", "42-graph"];
 const FLAVOR_BUILD = { v1: [...BUILD.slice(0, -2), ...PORTED, "40-lucide", "09-check"], cui: [...BUILD.slice(0, -2), "20-controls", "21-feedback", "22-menus", "23-actions", "24-inputs", "25-pickers", "26-navigation", "27-overlays", "28-data", "29-charts", "30-planning", "31-motion", "32-ai", "40-lucide", "09-check"] };
 const args = process.argv.slice(2).filter((s, i, a) => s !== "--wipe" && s !== "--flavor" && a[i - 1] !== "--flavor");
 const steps = args.flatMap((s) => (s === "build" ? FLAVOR_BUILD[FLAVOR] || BUILD : [s]));
