@@ -1,7 +1,7 @@
 {
   "name": "angelo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Your Figma selection as compact text an AI agent reads and edits: Figma plugin, local bridge and MCP server",
   "license": "MIT",
   "author": "Microburo",
