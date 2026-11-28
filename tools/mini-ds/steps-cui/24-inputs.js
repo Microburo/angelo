@@ -105,7 +105,7 @@ if (CUI) {
 // ---- One time code: boxes grouped 3 + 3 around a dash ----------------------------------------------------------------
 const codeBox = await variants("Code box", { State: ["Empty", "Filled", "Active"] }, async ({ State }) => {
   const stroke = State === "Active" ? "border/focus" : State === "Filled" ? "border/input" : "border/strong";
-  const b = box("code-box", { component: true, dir: "row", w: 44, minH: 52, radius: "input", align: "CENTER", cross: "CENTER", fill: "bg/surface", stroke, sw: State === "Active" ? 2 : 1 });
+  const b = box("code-box", { component: true, dir: "row", w: 44, h: 52, minH: 52, radius: "input", align: "CENTER", cross: "CENTER", fill: "bg/surface", stroke, sw: State === "Active" ? 2 : 1 });
   const d = await text("4", "Paragraph/Large Medium", "text/primary", "digit");
   d.visible = State === "Filled";
   b.appendChild(d);
