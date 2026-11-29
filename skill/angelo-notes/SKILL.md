@@ -12,12 +12,13 @@ Notes come from the Angelo panel in Figma (text, target layers, files, @mentions
 
 ## Start
 
-1. `note_get`; handle open notes oldest first.
-2. Watch: `Monitor` on `node bridge/src/watch.mjs` (from the angelo repo, timeout_ms 1800000, description "notes Angelo"). Each new note, follow-up or message arrives as one JSON line: `note` (id, targets, options) and, for a new note, `read` (path of the Angelo read of its first target, still the last read, so `angelo_apply` works on it) plus `tree` when the target is short. The watcher claims each new note (Working), stores its before picture, publishes your skills and models to the panel. At expiry re-arm silently; never stop it on your own. Without Monitor: `note_get` with `wait: 280` in a loop.
+1. Load every `angelo` tool in one `ToolSearch` (`+angelo`), now and again after each compaction, so no note pays for it.
+2. `note_get`; handle open notes oldest first.
+3. Watch: `Monitor` on `node bridge/src/watch.mjs` (from the angelo repo, timeout_ms 1800000, description "notes Angelo"). Each new note, follow-up or message arrives as one JSON line: `note` (id, targets, options) and, for a new note, `read` (path of the Angelo read of its first target, still the last read, so `angelo_apply` works on it) plus `tree` when the target is short. The watcher claims each new note (Working), stores its before picture, publishes your skills and models to the panel. At expiry re-arm silently; never stop it on your own. Without Monitor: `note_get` with `wait: 280` in a loop.
 
 ## One note
 
-The designer waits on every call. A simple note (duplicate, rename, recolor, resize, rebind) is **one call**: the event carries the tree (no file read, no `note_get id`); one `angelo_apply` (or `local_figma_use`) with `note: <id>` and `finish: "<reply>"` that finds what to change (filter by structure, skip what already matches). Done when the call returns; changed layers and after picture follow on their own.
+The designer waits on every call, each costs several seconds. A simple note (duplicate, rename, recolor, resize, rebind, fix) is **one call**: the event carries the tree and, when nothing else is needed, `fast` (no file read, no `note_get id`); one `angelo_apply` (or `local_figma_use`) with `note: <id>` and `finish: "<reply>"` that finds what to change and changes it in the same exec (filter by structure, skip what already matches; no separate diagnostic call, no verification shot, no separate finish). Done when the call returns; changed layers and after picture follow on their own.
 
 1. Watcher note = already claimed; otherwise `note_apply` `{claim: true}`: the reply carries your agent name and the Angelo read of the target (no `angelo_read` needed).
 2. `note_get id` only when the event is not enough (files, mentions, options, thread).

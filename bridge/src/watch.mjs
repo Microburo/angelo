@@ -10,7 +10,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { noteLine } from "./note-line.mjs";
+import { isSimple, noteLine } from "./note-line.mjs";
 import { figmaRunning, makeClient } from "./client.mjs";
 
 const DATA = process.env.ANGELO_DATA || join(homedir(), ".angelo", "notes");
@@ -85,6 +85,9 @@ async function publishOffers() {
 
 // A short target goes inline (its tree section only), so a simple note needs no file read.
 const INLINE_TREE = 1500;
+// Carried by a simple note's event: the designer waits on every extra call, and a long session
+// may not have the skill in mind any more.
+const FAST = "event is complete: no note_get, no check; one change call with note + finish, then end the turn";
 function inlineTree(path) {
   try {
     const tree = readFileSync(path, "utf8").split("# tree\n")[1];
@@ -120,7 +123,8 @@ for (;;) {
         read = got.read;
         seen[it.id] = "claimed";
       } else seen[it.id] = it.userAt || it.updatedAt;
-      emit(read ? { note: noteLine(it), read, ...inlineTree(read) } : { note: noteLine(it) });
+      const fast = read && isSimple(it) ? { fast: FAST } : {};
+      emit(read ? { note: noteLine(it), read, ...inlineTree(read), ...fast } : { note: noteLine(it) });
     }
     if (items.length) saveSeen();
   } catch (error) {

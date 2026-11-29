@@ -1,3 +1,13 @@
+// Nothing beyond the note line itself: no options, files, mentions or extra messages, so
+// note_get would add nothing and the note can be done in one call.
+export function isSimple(it) {
+  return (
+    it.scope !== "file" && !(it.variations > 1) && !it.useComments && !it.model && !it.planFirst &&
+    !it.skill && !it.library && !it.mentions?.length && !it.attachments?.length && !it.batchId &&
+    !it.thread.some((m) => m.from === "user")
+  );
+}
+
 // One line per note, shared by note_get (MCP) and the notes watcher.
 export function noteLine(it) {
   const last = it.thread.at(-1);
