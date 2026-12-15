@@ -522,7 +522,13 @@ if (reconnected) {
   writeFileSync(onNote, JSON.stringify({ type: "tool_use", name: "mcp__angelo__note_apply", input: {} }) + "\n");
   writeFileSync(otherSession, JSON.stringify({ type: "tool_use", name: "Bash", input: { command: "ls" } }) + "\n");
   const other = await runHook("permission-hook.mjs", { ...bash, transcript_path: otherSession });
-  check("15n. another session (no notes call in its transcript) keeps asking at the terminal", other.out === null, `${other.ms} ms`);
+  check("15i2. another session (no notes call in its transcript) keeps asking at the terminal", other.out === null, `${other.ms} ms`);
+  // a channel session gets the note as a <channel> message and may finish it without any notes tool
+  const viaChannel = join(transcripts, "channel.jsonl");
+  writeFileSync(viaChannel, JSON.stringify({ type: "user", message: { role: "user", content: `<channel source="angelo" note_id="${created.id}" agent="main">\nAngelo note` } }) + "\n");
+  answerNext("permission", { decision: "once" });
+  const channel = await runHook("permission-hook.mjs", { ...bash, transcript_path: viaChannel });
+  check("15i3. a channel session on the note gets the panel's answer", channel.out?.hookSpecificOutput?.decision?.behavior === "allow", `${channel.ms} ms`);
   answerNext("permission", { decision: "once" });
   const once = await runHook("permission-hook.mjs", { ...bash, transcript_path: onNote });
   check("15k. permission answered in the panel allows the tool", once.out?.hookSpecificOutput?.decision?.behavior === "allow", `${once.ms} ms`);

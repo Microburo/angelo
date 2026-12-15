@@ -58,6 +58,6 @@ A new designer message is a follow-up: `note_get id`, answer the last message on
 
 - The designer's file comes first: reuse its components, variables and text styles; never hard-code a value that has a variable.
 - Change only what the note asks.
-- Permission prompts, questions and plans show in the panel while a note is Working, only for the session on that note (it called the notes tools or runs the watcher); other sessions ask at the terminal (hooks in `bridge/hooks/`); a refusal there is final for that action.
+- Permission prompts, questions and plans show in the panel while a note is Working, only for the session on that note (it called the notes tools, runs the watcher or got the note through the channel); other sessions ask at the terminal (hooks in `bridge/hooks/`); a refusal there is final for that action.
 - Panel closed or plugin disconnected → tell the designer once in the terminal, keep waiting.
 - Tuning Angelo itself while on a note (plugin or bridge fix, web-to-figma rule, gotcha found), whatever the session's project: record it in the angelo repo (`docs/`, `skill/`) and in Angelo's brain nodes, never in the current project's memory.

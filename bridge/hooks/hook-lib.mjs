@@ -34,8 +34,9 @@ export function transcriptTail(path, re, fallback) {
   }
 }
 
-// On a note = this session called the notes tools or runs the notes watcher (tool inputs only, not their output)
-const ON_NOTE = /"name":\s*"mcp__angelo__note_|"command":\s*"[^"]*watch\.mjs/;
+// On a note = this session called the notes tools, runs the notes watcher (tool inputs only, not their output)
+// or got a note through the channel (the message itself, not the MCP instructions that name the tag)
+const ON_NOTE = /"name":\s*"mcp__angelo__note_|"command":\s*"[^"]*watch\.mjs|<channel source=\\"angelo\\" note_id=/;
 
 // The panel takes over only while it is open and this session is on a note; any other session asks at the terminal.
 export async function noteInPanel(input = {}) {
