@@ -54,6 +54,7 @@ Notation:
 - Reply `# applied N ops · M nodes` counts nodes really changed; `· K unchanged (already as asked)` / `no change` = props already there. Diff capped (≈ 60 lines, ≈ 1.3k tokens); the rest counted on `# N more node(s), not detailed`.
 - Nodes a write moves (children, siblings, ancestors: gap, resize in auto-layout) stay writable with no new read; past 300 the reply says `angelo_read before writing on them`.
 - Never fetch an id you did not read (`0:1` loads the whole file).
+- The designer's selection is set aside while you work in it (it shakes on screen): during every write, and for as long as your cursor stays on or inside the selected layers, reads included; it comes back by itself when the cursor leaves. In `local_figma_use`, read it via `H.selection`, never `figma.currentPage.selection` (empty meanwhile), and never set the selection back yourself.
 
 ## Live cursor — automatic
 
@@ -87,3 +88,4 @@ Mobile version of a desktop frame → `mobile-from-desktop` (`mobile-from-deskto
 - "plugin disconnected" → ask the user to open Plugins → Development → Angelo; never fall back to another Figma MCP silently.
 - Batch refused "changed since read" → re-read the node, recompute, resend.
 - Note's Undo after `local_figma_use`: fetched nodes and up to 400 layers below are covered; past that, `undo` in the reply names the roots left out → `H.keep(node)` the layers the script changes.
+- `clone()` inside a `local_figma_use` with `note:` → reply says "no revertible change": the copies are not behind Undo (observed 01/12/2026, 2 clones of a frame) → say so in the reply, the designer deletes them by hand.

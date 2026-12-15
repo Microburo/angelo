@@ -1,6 +1,7 @@
 // Automatic agent cursor: any write (exec or apply) shows the cursor and the
 // gradient ring on the nodes it touches, without code in the script.
-// - created lazily on the first change or the first node a script fetches by id
+// - created lazily on the first change; nodes a script only fetched are shown when nothing changed
+// - stays in the designer's view: an off-screen node is skipped while something on screen is shown
 // - apply knows its targets: visit(node) glides there before the change lands
 // - exec listens to nodechange; reflow-only changes (a hug parent resizing, a fill
 //   child following) are ignored unless nothing else changed
@@ -69,6 +70,14 @@ const visibleOf = (n: SceneNode): SceneNode | null => {
 };
 
 // The child of a top-level frame that holds n (n itself when it is top-level or one level below)
+// Whether n is (at least partly) on screen; no viewport (fake plugin) counts as on screen
+const onScreen = (n: SceneNode | null): boolean => {
+  const b = n && !n.removed ? n.absoluteBoundingBox : null;
+  const vb = figma.viewport && figma.viewport.bounds;
+  if (!b || !vb) return true;
+  return b.x < vb.x + vb.width && b.x + b.width > vb.x && b.y < vb.y + vb.height && b.y + b.height > vb.y;
+};
+
 const sectionOf = (n: SceneNode): SceneNode => {
   let s = n;
   for (let p = n.parent; p && p.type !== "PAGE" && p.type !== "DOCUMENT"; p = p.parent) {
@@ -85,6 +94,7 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
   const live = new Set<SceneNode>();
   const queue: SceneNode[] = [];
   const reflow: SceneNode[] = [];
+  const fetched: SceneNode[] = [];
   let cursor: Cursor | null = null;
   let starting: Promise<void> | null = null;
   let off = false;
@@ -133,6 +143,9 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
       if (rushEnd && queue.length > RUSH_KEEP) queue.splice(0, queue.length - RUSH_KEEP);
       const n = queue.shift()!;
       if (n === current) continue;
+      // Off screen while there is something on screen to show: skipped, the cursor does not
+      // leave the designer's view to visit a far frame and come back
+      if (!onScreen(n) && ((current && onScreen(current)) || queue.some(onScreen))) continue;
       const dwell = sectioned ? SECTION_DWELL_MS : DWELL_MS;
       // what is left of the rush budget, shared between the nodes still to show
       if (rushEnd) await show(n, Math.max(HOP_MS, Math.min(STEP_MS, (rushEnd - Date.now()) / (queue.length + 1))), 0);
@@ -232,6 +245,7 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
       if (!cursor) return;
       const late = Date.now() - t0 > VISIT_MS;
       if (!bulk()) {
+        if (!onScreen(v) && current && onScreen(current)) return;
         if (late) cursor.ring.follow(v);
         else if (v !== current) await show(v, STEP_MS, DWELL_MS);
       } else {
@@ -248,16 +262,12 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
         }
       }
     },
+    // A fetch is not a change: kept aside, shown only when the script changes nothing (a node
+    // fetched only to be read, e.g. a colour reference in another frame, sent the cursor there)
     point: (n) => {
       if (off || !n || !("visible" in n) || isCursorNode(n)) return;
       const v = visibleOf(n as SceneNode);
-      if (!v) return;
-      seen.add(n.id);
-      toBulk();
-      if (sectioned) {
-        if (!addSection(v)) return;
-      } else push(queue, v);
-      ensure().then(kick);
+      if (v) push(fetched, v);
     },
     yieldTo: () => close(),
     finish: async () => {
@@ -279,8 +289,10 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
         unlisten();
         // Only reflow seen (a script that only moved or resized nodes): show that
         if (!queue.length && !cursor && reflow.length) queue.push(...reflow);
-        if (queue.length) await ensure();
       }
+      // Nothing changed: the nodes the script fetched (as before, a read-only script points at them)
+      if (!queue.length && !cursor && fetched.length) queue.push(...fetched);
+      if (queue.length) await ensure();
       if (!cursor) return close();
       // precise: the latest nodes, the script's last gestures (sections are capped already)
       if (!sectioned && queue.length > DRAIN_KEEP) queue.splice(0, queue.length - DRAIN_KEEP);

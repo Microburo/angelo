@@ -6,9 +6,10 @@
 
 import { pointAt } from "./autocursor";
 import { release, sweep } from "./cursor";
-import { afterward, runExec, settled } from "./exec";
+import { afterClosing, afterward, runExec, settled } from "./exec";
 import { nodeOf } from "./lookup";
 import { exportForRpc, initNotes, onNotesMessage } from "./notes";
+import { heldSelection, holdSelection, onSelectionBack, releaseSelection, selectionMoved } from "./selection";
 import { renderAddendum, snapshot } from "./serialize/addendum";
 import { quote } from "./serialize/format";
 import { Legend } from "./serialize/legend";
@@ -87,7 +88,7 @@ function register(agent: string, session: Session): void {
 }
 
 function selectionSummary(): Record<string, unknown> {
-  const nodes = figma.currentPage.selection;
+  const nodes = heldSelection();
   return {
     page: figma.currentPage.name,
     count: nodes.length,
@@ -118,7 +119,7 @@ async function resolveRoots(
       label: `page:${quote(figma.currentPage.name)}`,
     };
   }
-  const selection = figma.currentPage.selection;
+  const selection = heldSelection();
   if (!selection.length) throw new Error("empty selection in Figma");
   return { roots: selection.slice(), label: `selection(${selection.length})` };
 }
@@ -245,22 +246,12 @@ async function run(request: Request): Promise<unknown> {
       // the failing line, the images taken before the throw), so it is never
       // turned into an RPC rejection here.
       if (typeof params.code !== "string") throw new Error("exec: `code` missing");
-      return runExec(params.code, params.file, params.quiet === true, params.revert === true, agentOf(params));
-    case "apply": {
-      // A sid held by another agent: say so, "replaced by read N" would send the agent the wrong way
-      const mine = sessions.get(agentOf(params)) ?? null;
-      if (params.sid !== undefined && (!mine || Number(params.sid) !== mine.sid)) {
-        for (const [owner, other] of sessions) {
-          if (other !== mine && other.sid === Number(params.sid)) {
-            throw new Error(`read ${params.sid} belongs to agent "${owner}", not "${agentOf(params)}" — run angelo_read as "${agentOf(params)}"`);
-          }
-        }
-      }
-      return applyOps(params, mine);
-    }
+      return deselected(() => runExec(params.code as string, params.file, params.quiet === true, params.revert === true, agentOf(params)));
+    case "apply":
+      return deselected(() => applyChecked(params));
     // Notes: a note's Undo, local fonts, text jobs, pictures for the note
     case "patch":
-      return applyPatch(params as any);
+      return deselected(() => applyPatch(params as any));
     case "fonts":
       return { fonts: await listFonts(params.query) };
     case "export":
@@ -268,6 +259,30 @@ async function run(request: Request): Promise<unknown> {
     default:
       throw new Error(`unknown method: ${request.method}`);
   }
+}
+
+// A write runs with the designer's selection set aside (its outline shakes under every change);
+// after the cursor pass, what the agent's cursor is not on comes back (selection.ts)
+async function deselected<T>(write: () => Promise<T>): Promise<T> {
+  holdSelection();
+  try {
+    return await write();
+  } finally {
+    afterClosing().then(releaseSelection);
+  }
+}
+
+async function applyChecked(params: Record<string, unknown>): Promise<unknown> {
+  // A sid held by another agent: say so, "replaced by read N" would send the agent the wrong way
+  const mine = sessions.get(agentOf(params)) ?? null;
+  if (params.sid !== undefined && (!mine || Number(params.sid) !== mine.sid)) {
+    for (const [owner, other] of sessions) {
+      if (other !== mine && other.sid === Number(params.sid)) {
+        throw new Error(`read ${params.sid} belongs to agent "${owner}", not "${agentOf(params)}" — run angelo_read as "${agentOf(params)}"`);
+      }
+    }
+  }
+  return applyOps(params, mine);
 }
 
 function post(message: Record<string, unknown>): void {
@@ -342,8 +357,11 @@ figma.ui.onmessage = async (message: any) => {
 };
 
 const onChange = (): void => {
+  // a set-aside or its give-back is not the designer's: posted once when the selection is back
+  if (!selectionMoved()) return;
   postSelection();
 };
+onSelectionBack(postSelection);
 figma.on("selectionchange", onChange);
 figma.on("currentpagechange", onChange);
 // A cursor held between calls is a node of the file: none is left behind when the plugin closes,

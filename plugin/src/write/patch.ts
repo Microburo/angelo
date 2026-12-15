@@ -189,12 +189,17 @@ export class RevertLog {
         return;
       }
       const layer = stack.pop() as SceneNode;
-      if (!this.kept.has(layer.id)) {
-        this.keep(layer);
-        this.deep += 1;
+      // a stale instance sublayer (its main's layer gone) throws on any read: skipped, the rest kept
+      try {
+        if (!this.kept.has(layer.id)) {
+          this.keep(layer);
+          this.deep += 1;
+        }
+        const kids = (layer as any).children;
+        if (Array.isArray(kids)) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+      } catch {
+        this.kept.delete(layer.id);
       }
-      const kids = (layer as any).children;
-      if (Array.isArray(kids)) for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
     }
   }
 

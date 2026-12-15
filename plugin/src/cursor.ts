@@ -5,6 +5,7 @@
 // Figma only repaints when the script yields, hence the 16 ms pauses.
 
 import { loadFont } from "./fonts";
+import { handingOver, ringOn, watchRing } from "./selection";
 
 const ACCENT = { r: 0xd9 / 255, g: 0x77 / 255, b: 0x57 / 255 };
 const WHITE = { r: 1, g: 1, b: 1 };
@@ -175,6 +176,8 @@ export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress
   const rings = [glow, line];
 
   let target: SceneNode | null = null;
+  // what is selected under the ring stays set aside as long as the ring is on it
+  const unwatch = watchRing(line, () => target);
   let box = { x: 0, y: 0, w: 0, h: 0 };
   let from = box;
   let angle = 0;
@@ -233,6 +236,7 @@ export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress
     follow: (t) => {
       if (t !== target) from = { ...box };
       target = t;
+      if (t) ringOn(t);
       if (!t) for (const r of rings) r.visible = false;
       // throttled timers: the next tick is up to 1 s away, the cursor may be gone by then
       else if (lagging && !stopped && !line.removed) draw();
@@ -248,6 +252,7 @@ export function makeRing(live: Set<SceneNode>, above: SceneNode[] = [], progress
         live.delete(r);
         if (!r.removed) r.remove();
       }
+      unwatch();
     },
   };
 }
@@ -283,7 +288,7 @@ export interface Cursor {
 
 // `live` tracks cursors of the current exec so runExec can remove leftovers on error.
 export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<Cursor> {
-  release(name);
+  handingOver(() => release(name));
   // Leftovers of an exec cut short (timeout, plugin reloaded): its `live` set is gone, so nothing
   // removed them. This agent's held cursor was just released: any other one on the page that no
   // other agent holds is an orphan.
@@ -545,7 +550,9 @@ export async function makeCursor(live: Set<SceneNode>, name = "main"): Promise<C
       rest = 6;
     };
     const drift = () => {
-      if (!on || node.removed) return;
+      if (!on) return;
+      // removed from outside (deleted by hand, swept): the ring goes too, what it held comes back
+      if (node.removed) return stop();
       const now = Date.now();
       if (now > end && !(tasks.has(name) && now < start + TASK_HOLD_MS)) return stop();
       // its note is done (the finish may arrive before or after this hold began)

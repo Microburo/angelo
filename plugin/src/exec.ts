@@ -12,6 +12,7 @@ import { loadFont } from "./fonts";
 import { icon } from "./icons";
 import { kit } from "./kit";
 import { lintNodes } from "./lint";
+import { heldSelection } from "./selection";
 import { Patch, RevertLog } from "./write/patch";
 
 const MAX_IMAGES = 6;
@@ -71,6 +72,11 @@ const makeH = (
     color: toRgb(h),
     opacity: opacity === undefined ? 1 : opacity,
   }),
+
+  // The designer's selection: it is set aside while the agent works in it (figma.currentPage.selection is then empty), this keeps it
+  get selection() {
+    return heldSelection().slice();
+  },
 
   // getNodeByIdAsync shorthand (the sync one is deprecated)
   byId: async (id: string) => {
@@ -310,9 +316,11 @@ export const afterward = (pass: { done: Promise<void>; hurry: () => void }): voi
   hurry = pass.hurry;
   closing = Promise.all([closing, pass.done]).then(() => {});
 };
+// The closing pass is over, or took too long
+export const afterClosing = (): Promise<void> => Promise.race([closing, pause(CLOSING_MAX_MS)]);
 export const settled = (): Promise<void> => {
   hurry();
-  return Promise.race([closing, pause(CLOSING_MAX_MS)]);
+  return afterClosing();
 };
 
 // quiet: no agent cursor and no closing wait. Plugin timers are clamped to ~1 s, so the
@@ -346,7 +354,7 @@ export async function runExec(code: string, file?: unknown, quiet = false, rever
     } catch {}
   };
   const log = revert ? new RevertLog() : null;
-  if (log) figma.currentPage.selection.slice(0, 50).forEach((n) => log.keepTree(n, KEEP_DEEP));
+  if (log) heldSelection().slice(0, 50).forEach((n) => log.keepTree(n, KEEP_DEEP));
   figma.commitUndo();
   // The cursor's closing pass, the drop of script cursors and the undo commit run
   // after the reply: a read-only script no longer waits for the nodechange settle.
