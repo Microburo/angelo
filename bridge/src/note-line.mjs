@@ -8,6 +8,17 @@ export function isSimple(it) {
   );
 }
 
+// A notes-feed event as one channel message: what the watcher puts on one JSON line, as text.
+export function channelContent(event) {
+  return [
+    "Angelo note (already claimed, handle it with the angelo-notes skill):",
+    event.note,
+    event.read ? `read: ${event.read}` : "",
+    event.tree ? `tree:\n${event.tree}` : "",
+    event.fast ? `fast: ${event.fast}` : "",
+  ].filter(Boolean).join("\n");
+}
+
 // One line per note, shared by note_get (MCP) and the notes watcher.
 export function noteLine(it) {
   const last = it.thread.at(-1);

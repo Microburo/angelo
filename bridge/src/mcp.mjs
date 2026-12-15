@@ -8,7 +8,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { noteLine } from "./note-line.mjs";
+import { channelContent, noteLine } from "./note-line.mjs";
+import { startFeed } from "./feed.mjs";
+import { execFileSync } from "node:child_process";
 import { figmaRunning, makeClient } from "./client.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -71,7 +73,31 @@ function fail(value) {
   return { content: [{ type: "text", text: `Error: ${value}` }], isError: true };
 }
 
-const server = new McpServer({ name: "angelo", version: "0.1.0" });
+// Channel mode (the `angelo` launcher sets it): panel notes are pushed into the session as
+// <channel source="angelo"> messages by the notes feed, instead of a watcher under Monitor.
+// The launcher sets ANGELO_CHANNEL to the pid of the Claude Code it becomes. Every child inherits
+// the variable (a `claude -p` run from Bash or by the bridge): only the MCP whose own Claude Code
+// is that pid (parent, or grandparent through a shell) opens the channel.
+function launchedByChannel() {
+  const owner = Number(process.env.ANGELO_CHANNEL);
+  if (!owner) return false;
+  if (owner === process.ppid) return true;
+  try {
+    return Number(execFileSync("ps", ["-o", "ppid=", "-p", String(process.ppid)], { encoding: "utf8" }).trim()) === owner;
+  } catch {
+    return false;
+  }
+}
+const CHANNEL = launchedByChannel();
+const RECEIVER = `mcp-${process.pid}`;
+const CHANNEL_INSTRUCTIONS =
+  'Angelo panel notes arrive as <channel source="angelo"> messages: each is a note already claimed for you; ' +
+  "handle it with the angelo-notes skill, then end the turn. Never arm the notes watcher (Monitor) in this session.";
+
+const server = new McpServer(
+  { name: "angelo", version: "0.1.0" },
+  CHANNEL ? { capabilities: { experimental: { "claude/channel": {} } }, instructions: CHANNEL_INSTRUCTIONS } : undefined
+);
 
 server.registerTool(
   "local_figma_use",
@@ -177,6 +203,7 @@ server.registerTool(
     ];
     if (state.links) lines.push(`extension: ${state.links.extension ? "panel open in the browser" : "no panel open"}`);
     if (client.outdated()) lines.push("mcp: this MCP server runs old code (source changed since it started) → /mcp reconnect angelo");
+    lines.push(`channel: ${CHANNEL ? "on (notes arrive by themselves, never arm the watcher)" : "off"}`);
     const manifest = join(here, "..", "..", "plugin", "manifest.json");
     if (!state.plugin) lines.push(PLUGIN_HINT, ...(existsSync(manifest) ? [`manifest: ${manifest} (Plugins → Development → Import plugin from manifest…)`] : []));
     if (state.selection) {
@@ -367,7 +394,7 @@ server.registerTool(
       }
       if (wait != null) {
         const ms = Math.max(1, Math.min(Number(wait) || 45, 280)) * 1000;
-        const items = await api("/notes/wait", { method: "POST", body: { timeout: ms, seen: Object.fromEntries(seen) }, timeout: ms + 10000 });
+        const items = await api("/notes/wait", { method: "POST", body: { timeout: ms, seen: Object.fromEntries(seen), ...(CHANNEL ? { receiver: RECEIVER } : {}) }, timeout: ms + 10000 });
         for (const it of items) seen.set(it.id, it.updatedAt);
         return text(items.length ? `${header(items.length)}\n${numbered(items)}` : "nothing yet: call note_get again");
       }
@@ -464,6 +491,23 @@ server.registerTool(
     return text(out.join("\n"));
   }
 );
+
+// Channel mode: once Claude Code is connected, the notes feed holds the bridge's wait for this
+// session; each note goes in as one channel message. Outages and the rest only go to stderr (the
+// MCP log), never into the conversation.
+if (CHANNEL) {
+  server.server.oninitialized = () => {
+    startFeed({
+      client,
+      receiver: RECEIVER,
+      onNote: (event) =>
+        server.server
+          .notification({ method: "notifications/claude/channel", params: { content: channelContent(event), meta: { note_id: event.id, agent: event.agent || "main" } } })
+          .catch(() => {}),
+      onStatus: (status) => process.stderr.write(`angelo channel: ${status}\n`),
+    });
+  };
+}
 
 await server.connect(new StdioServerTransport());
 

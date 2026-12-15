@@ -15,7 +15,7 @@ const input = JSON.parse((await readStdin()) || "{}");
 const tool = input.tool_name;
 const args = input.tool_input || {};
 if (tool !== "AskUserQuestion" && tool !== "ExitPlanMode") process.exit(0);
-const note = await noteInPanel();
+const note = await noteInPanel(input);
 if (!note) process.exit(0);
 
 if (tool === "AskUserQuestion") {

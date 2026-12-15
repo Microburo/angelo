@@ -515,11 +515,19 @@ if (reconnected) {
   await post(`/notes/${created.id}/claim`, {});
   const safe = await Promise.all(["note_get", "note_apply", "angelo_read"].map((n) => runHook("permission-hook.mjs", { tool_name: `mcp__angelo__${n}`, tool_input: {} })));
   check("15j. note_get, note_apply and the read tools allowed without asking", safe.every((r) => r.out?.hookSpecificOutput?.decision?.behavior === "allow"));
+  // the panel answers only for the session on the note (its transcript called the notes tools)
+  const transcripts = mkdtempSync(join(tmpdir(), "angelo-transcript-"));
+  const onNote = join(transcripts, "on-note.jsonl");
+  const otherSession = join(transcripts, "other.jsonl");
+  writeFileSync(onNote, JSON.stringify({ type: "tool_use", name: "mcp__angelo__note_apply", input: {} }) + "\n");
+  writeFileSync(otherSession, JSON.stringify({ type: "tool_use", name: "Bash", input: { command: "ls" } }) + "\n");
+  const other = await runHook("permission-hook.mjs", { ...bash, transcript_path: otherSession });
+  check("15n. another session (no notes call in its transcript) keeps asking at the terminal", other.out === null, `${other.ms} ms`);
   answerNext("permission", { decision: "once" });
-  const once = await runHook("permission-hook.mjs", bash);
+  const once = await runHook("permission-hook.mjs", { ...bash, transcript_path: onNote });
   check("15k. permission answered in the panel allows the tool", once.out?.hookSpecificOutput?.decision?.behavior === "allow", `${once.ms} ms`);
   answerNext("question", { decision: "answer", answers: { "Which color?": "Blue" } });
-  const asked = await runHook("ask-hook.mjs", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which color?", options: [{ label: "Blue" }] }] } });
+  const asked = await runHook("ask-hook.mjs", { tool_name: "AskUserQuestion", transcript_path: onNote, tool_input: { questions: [{ question: "Which color?", options: [{ label: "Blue" }] }] } });
   check("15l. panel answers go back as AskUserQuestion input", asked.out?.hookSpecificOutput?.updatedInput?.answers?.["Which color?"] === "Blue");
   const down = await runHook("permission-hook.mjs", bash, "3078");
   check("15m. bridge down: hook stays silent and fast", down.out === null && down.ms < 3000, `${down.ms} ms`);
@@ -580,6 +588,44 @@ if (reconnected) {
   await wait(150);
   const q = lastNotes().items.find((i) => i.id === quick.id);
   check("17l. finish on a change call marks the note done", q?.status === "done" && /done/.test(one.content[0].text), `${q?.status} · ${one.content[0].text.split("\n")[0]}`);
+
+  // a bridge job (auto-correction) is claimed and finished by the bridge itself: it still gets the
+  // two pictures the panel's thumbnail needs
+  {
+    const { createNotes } = await import("./bridge/src/notes.mjs");
+    const jobData = mkdtempSync(join(tmpdir(), "angelo-job-"));
+    const exported = [];
+    process.env.ANGELO_DATA = jobData;
+    const own = createNotes({ send: () => {}, call: async (method, params) => (exported.push(`${method} ${params.id} ${params.agent ?? "-"}`), { data: PNG_1PX }), panelOpen: () => false });
+    delete process.env.ANGELO_DATA;
+    const line = own.job({ title: "Correction automatique · Card", node: { id: "1:2", name: "Card", type: "FRAME" } });
+    await wait(20);
+    const during = existsSync(join(jobData, "images", "1-before.png")) && !existsSync(join(jobData, "images", "1-after.png"));
+    line.finish("Identique à la capture.");
+    await wait(20);
+    check(
+      "17m. a bridge job gets its before and after pictures",
+      during && existsSync(join(jobData, "images", "1-after.png")) && exported.join() === "export 1:2 -,export 1:2 -",
+      exported.join()
+    );
+  }
+
+  // the model pass of an auto-correction: each headless agent's cursor leaves when the agent ends
+  {
+    const fake = join(DATA, "fake-claude.mjs");
+    writeFileSync(fake, `#!/usr/bin/env node\nconsole.log(JSON.stringify({ type: "result", result: "rien à corriger" }));\n`, { mode: 0o755 });
+    const caseDir = mkdtempSync(join(tmpdir(), "angelo-case-"));
+    const issues = ['"A" #1:2 off by x 0 y 9 px (capture x 0 y 100 50×20)', '"B" #1:3 off by x 0 y 9 px (capture x 0 y 900 50×20)'];
+    execs.length = 0;
+    const run = spawn(process.execPath, [join(here, "tools/autofix.mjs"), "--file", FILE, "--root", "1:1", "--case", caseDir, "--issues", JSON.stringify(issues)], { env: { ...env, CLAUDE_BIN: fake }, stdio: "ignore" });
+    const exit = await new Promise((r) => run.on("close", r));
+    const released = execs.filter((c) => /^H\.releaseIdle\(/.test(c)).sort().join(" ");
+    check(
+      "17n. autofix helpers release their cursor when they end",
+      exit === 0 && released === 'H.releaseIdle("Berta"); return 1; H.releaseIdle("Maximus"); return 1;',
+      `exit ${exit} · ${released}`
+    );
+  }
 
   // ── 15n–15q. one wait for notes and permissions, notes writes deduplicated by rid, claim in one call, storage migration
   const get = (path) => fetch(B + path).then((r) => r.json());
@@ -1166,6 +1212,130 @@ if (reconnected) {
   try {
     legacy.kill();
   } catch {}
+}
+
+// ── 19. one receiver on the notes wait (newest wins), claims of a receiver gone handed back
+{
+  const RP = "3080";
+  const RDATA = mkdtempSync(join(tmpdir(), "angelo-lease-"));
+  const renv = { ...env, ANGELO_PORT: RP, ANGELO_DATA: RDATA, ANGELO_LOG: join(RDATA, "bridge.log"), ANGELO_ORPHAN_MS: "6000" } // above the 4 s presence beat;
+  const rb = spawn(process.execPath, [join(here, "bridge/src/server.mjs")], { env: renv, stdio: ["ignore", "ignore", "pipe"] });
+  await new Promise((res) => {
+    rb.stderr.on("data", (d) => /bridge on /.test(d) && res(true));
+    setTimeout(res, 3000, false);
+  });
+  const R = `http://127.0.0.1:${RP}`;
+  const rpost = (path, body) =>
+    fetch(R + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const rget = (path) => fetch(R + path).then((r) => r.json());
+  const poll = async (fn, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await wait(100)) {
+      const v = await fn();
+      if (v) return v;
+    }
+    return null;
+  };
+
+  const heldA = rpost("/notes/wait", { timeout: 5000, seen: {}, receiver: "a" });
+  await wait(150);
+  const heldB = rpost("/notes/wait", { timeout: 1200, seen: {}, receiver: "b" });
+  const a1 = await Promise.race([heldA, wait(1000).then(() => null)]);
+  const a2 = await rpost("/notes/wait", { timeout: 1000, seen: {}, receiver: "a" });
+  check("19a. a newer receiver takes the wait: the older held wait answers 409 replaced", a1?.status === 409 && a1.body.error === "replaced" && a2.status === 409, `${a1?.status ?? "still held"} · ${a2.status}`);
+  await heldB;
+
+  const orphan = (await rpost("/notes", { note: "orphan" })).body;
+  const touched = (await rpost("/notes", { note: "touched" })).body;
+  await rpost(`/notes/${orphan.id}/claim`, { receiver: "c" });
+  await rpost(`/notes/${touched.id}/claim`, { receiver: "c" });
+  await rpost(`/notes/${touched.id}/progress`, { text: "on it" });
+  const back = await poll(async () => {
+    const n = await rget(`/notes/${orphan.id}`);
+    return n.status === "pending" ? n : null;
+  }, 10000);
+  check("19b. a claim from a receiver that went away returns to Pending", back?.status === "pending" && !back.agent, back ? "pending" : (await rget(`/notes/${orphan.id}`)).status);
+  const kept = await rget(`/notes/${touched.id}`);
+  check("19c. a claimed note with activity is never handed back", kept.status === "working", kept.status);
+
+  const wproc = spawn(process.execPath, [join(here, "bridge/src/watch.mjs")], { env: renv, stdio: ["ignore", "pipe", "ignore"] });
+  const wout = [];
+  wproc.stdout.on("data", (c) => String(c).split("\n").filter(Boolean).forEach((l) => wout.push(JSON.parse(l))));
+  const wexit = new Promise((res) => wproc.on("exit", () => res(true)));
+  await wait(1000);
+  rpost("/notes/wait", { timeout: 1500, seen: {}, receiver: "newer" });
+  const wgone = await Promise.race([wexit, wait(2000).then(() => false)]);
+  check("19d. a watcher replaced by a newer receiver exits on its own", wgone === true && wout.at(-1)?.status === "replaced by a newer Claude session", JSON.stringify(wout.at(-1) ?? null));
+  if (!wgone) wproc.kill();
+
+  // channel mode: the MCP itself feeds the notes into the session, nothing else goes through it
+  const channelClient = async (extra) => {
+    const t = new StdioClientTransport({ command: process.execPath, args: [join(here, "bridge/src/mcp.mjs")], env: { ...renv, ...extra }, stderr: "pipe" });
+    const c = new Client({ name: "verify-channel", version: "1" }, { capabilities: {} });
+    const pushed = [];
+    c.fallbackNotificationHandler = async (n) => {
+      pushed.push(n);
+    };
+    await c.connect(t);
+    return { c, pushed };
+  };
+  // the launcher sets ANGELO_CHANNEL to the pid of the Claude Code it becomes: here, this process
+  const ch = await channelClient({ ANGELO_CHANNEL: String(process.pid) });
+  const viaCh = (await rpost("/notes", { note: "Channel me", nodes: [] })).body;
+  const mine = (id) => ch.pushed.filter((n) => n.method === "notifications/claude/channel" && n.params?.meta?.note_id === String(id));
+  await poll(() => mine(viaCh.id).length, 4000);
+  await wait(500);
+  const got = mine(viaCh.id);
+  check(
+    "19e. channel mode: the MCP declares claude/channel and pushes a created note once",
+    Boolean(ch.c.getServerCapabilities()?.experimental?.["claude/channel"]) && got.length === 1 && got[0].params.content.includes(`#${viaCh.id} `) && got[0].params.content.includes("Channel me"),
+    `${got.length} push(es)`
+  );
+  check("19h. a page-level simple note carries the fast hint", /\nfast: no selection/.test(got[0]?.params?.content || ""), got[0]?.params?.content?.split("\n").at(-1)?.slice(0, 40));
+
+  const oldPid = (await rget("/health")).pid;
+  rb.kill();
+  const restarted = await poll(async () => {
+    const h = await rget("/health").catch(() => null);
+    return h?.pid && h.pid !== oldPid ? h : null;
+  }, 12000);
+  if (restarted?.pid) strays.add(restarted.pid);
+  const afterRestart = restarted ? (await rpost("/notes", { note: "After restart", nodes: [] })).body : null;
+  const pushedAfter = afterRestart ? await poll(() => mine(afterRestart.id).length, 8000) : 0;
+  const foreign = ch.pushed.filter((n) => n.method !== "notifications/claude/channel" || !n.params?.meta?.note_id);
+  check("19g. status never pushed, notes still pushed after a bridge restart", Boolean(pushedAfter) && foreign.length === 0, `${restarted ? "restarted" : "no restart"} · ${foreign.length} other`);
+
+  // a plain session waiting with note_get stays outside the lease: the channel keeps the notes
+  const side = await channelClient({});
+  await side.c.callTool({ name: "note_get", arguments: { wait: 1 } });
+  const afterSide = (await rpost("/notes", { note: "After a plain wait", nodes: [] })).body;
+  const sideOk = await poll(() => mine(afterSide.id).length, 5000);
+  check("19j. a plain session's note_get wait never takes the notes from the channel", Boolean(sideOk), sideOk ? "pushed" : "not pushed");
+  await side.c.close();
+
+  // a channel replaced by a newer receiver keeps beating: its notes, claimed but not yet touched, stay its own
+  await rpost("/notes/wait", { timeout: 1500, seen: {}, receiver: "newest" });
+  await wait(7000);
+  const still = await rget(`/notes/${afterSide.id}`);
+  check("19k. a replaced channel session still alive keeps its claimed notes", still.status === "working", still.status);
+  await ch.c.close();
+
+  const plain = await channelClient({});
+  const quiet = (await rpost("/notes", { note: "No channel", nodes: [] })).body;
+  await wait(1500);
+  const stays = await rget(`/notes/${quiet.id}`);
+  check("19f. plain mode: no capability, no feed", !plain.c.getServerCapabilities()?.experimental?.["claude/channel"] && stays.status === "pending" && plain.pushed.length === 0, stays.status);
+  await plain.c.close();
+
+  // a helper inherits the variable (claude -p from the bridge or from Bash): not its launcher, no channel
+  const helper = await channelClient({ ANGELO_CHANNEL: "1" });
+  check("19i. an inherited ANGELO_CHANNEL (not this MCP's own launcher) opens no channel", !helper.c.getServerCapabilities()?.experimental?.["claude/channel"]);
+  await helper.c.close();
+  if (restarted?.pid) {
+    try {
+      process.kill(restarted.pid, "SIGTERM");
+    } catch {}
+  }
+  rb.kill();
 }
 
 await client.close();

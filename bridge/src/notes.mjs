@@ -130,6 +130,39 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     if (listening() !== lastListening) changed();
   }, 2000).unref();
 
+  // ---------- one receiver on the wait: the newest wins, the older one is told "replaced" for good ----------
+  // A note claimed by a receiver that holds no wait any more, untouched since the claim, goes back to
+  // Pending: the session it was pushed to went away before doing anything with it.
+  const ORPHAN_MS = Number(process.env.ANGELO_ORPHAN_MS ?? 90000);
+  const REPLACED = Symbol("replaced");
+  const startedAt = Date.now();
+  let lease = null;
+  const replaced = new Set();
+  const holding = new Map(); // receiver → Set of done() of its held waits
+  const lastSeen = new Map(); // receiver → last time a wait of it started or ended
+  function takeLease(receiver) {
+    if (replaced.has(receiver)) throw bad("replaced", 409);
+    if (lease === receiver) return;
+    if (lease) {
+      replaced.add(lease);
+      if (replaced.size > 100) replaced.delete(replaced.values().next().value);
+      for (const done of holding.get(lease) || []) done(REPLACED);
+    }
+    lease = receiver;
+  }
+  setInterval(() => {
+    const t = Date.now();
+    for (const it of items) {
+      const r = it.claimedBy;
+      if (it.status !== "working" || !r || it.updatedAt !== it.claimedAt || holding.get(r)?.size) continue;
+      if (t - Math.max(lastSeen.get(r) || startedAt, Date.parse(it.claimedAt)) < ORPHAN_MS) continue;
+      Object.assign(it, { status: "pending", agent: null, claimedBy: undefined, claimedAt: undefined, updatedAt: now() });
+      saveNote(it);
+      log(`note #${it.id} handed back to Pending: ${r} went away`);
+      changed();
+    }
+  }, Math.min(2000, Math.max(200, ORPHAN_MS / 2))).unref();
+
   // ---------- permissions, questions, plans: memory only ----------
   const perms = new Map();
   let permSeq = 0;
@@ -435,12 +468,17 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     it.focus = [...ids].filter(Boolean).slice(0, 500);
     if (!it.focus.length) it.focus = (it.nodes || []).map((n) => n.id);
     message(it, { from: "claude", text: b.text, status: "done", images: b.images });
-    const target = it.nodes?.[0]?.id || it.focus[0];
-    if (target) {
-      call("export", { id: target, maxPx: 1600, agent: it.agent }, { agent: it.agent })
-        .then(({ data }) => find(it.id) && snapshot(it, "after", data))
-        .catch(() => {});
-    }
+    shoot(it, "after", it.agent);
+  }
+
+  // The picture of a note's target, taken in the background through the Figma line. `agent`: the
+  // one whose turn it takes (none for a bridge job: its calls never wait behind a build).
+  function shoot(it, kind, agent = null) {
+    const target = it.nodes?.[0]?.id || it.focus?.[0];
+    if (!target) return;
+    call("export", { id: target, maxPx: 1600, ...(agent ? { agent } : {}) }, { agent })
+      .then(({ data }) => find(it.id) && snapshot(it, kind, data))
+      .catch(() => {});
   }
 
   function imageOf(it, kind) {
@@ -506,7 +544,9 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
 
   // hold a request until test() returns a value, the timeout passes, or the client leaves.
   // `counts`: the held wait is Claude listening (presence).
-  function hold(request, timeoutMs, test, counts = false) {
+  // `receiver`: the wait belongs to it (released with REPLACED when a newer receiver takes the lease).
+  function hold(request, timeoutMs, test, counts = false, receiver = null) {
+    if (receiver) lastSeen.set(receiver, Date.now());
     return new Promise((resolve) => {
       const first = test();
       if (first) return resolve(first);
@@ -517,6 +557,10 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
         clearTimeout(timer);
         bus.off("change", check);
         request.off("close", gone);
+        if (receiver) {
+          holding.get(receiver)?.delete(done);
+          lastSeen.set(receiver, Date.now());
+        }
         if (counts) {
           waiting--;
           beatAt = Date.now();
@@ -532,6 +576,10 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       const timer = setTimeout(done, timeoutMs, null);
       bus.on("change", check);
       request.on("close", gone);
+      if (receiver) {
+        if (!holding.has(receiver)) holding.set(receiver, new Set());
+        holding.get(receiver).add(done);
+      }
       if (counts) {
         waiting++;
         changed();
@@ -572,6 +620,8 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   async function route(request, url, parts, m, b, left) {
     if (parts[0] === "presence" && m === "POST") {
       beatAt = Date.now();
+      // a receiver's beat keeps its claims while it works between two waits
+      if (b.receiver) lastSeen.set(str(b.receiver, 80), beatAt);
       // a beat changes nothing the panel shows unless Claude was not listening
       if (!lastListening) changed();
       return ok({ ok: true });
@@ -657,7 +707,11 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
         const f = items.filter((i) => (i.status === "pending" || i.unread) && seen[i.id] !== (i.userAt || i.updatedAt) && (i.status !== "pending" || pickAgent(i)));
         return f.length ? f : null;
       };
-      return ok(((await hold(request, timeout, fresh, true)) || []).map(publicItem));
+      const receiver = b.receiver ? str(b.receiver, 80) : null;
+      if (receiver) takeLease(receiver);
+      const got = await hold(request, timeout, fresh, true, receiver);
+      if (got === REPLACED) throw bad("replaced", 409);
+      return ok((got || []).map(publicItem));
     }
     if (parts.length === 1 && m === "GET") {
       const status = url.searchParams.get("status");
@@ -685,7 +739,14 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       message(it, b);
       return ok(publicItem(it));
     }
-    if (parts[2] === "claim" && m === "POST") return ok(await claim(it, left));
+    if (parts[2] === "claim" && m === "POST") {
+      const out = await claim(it, left);
+      // a claim on behalf of a receiver: handed back if that receiver goes away before any change
+      it.claimedBy = b.receiver ? str(b.receiver, 80) : undefined;
+      it.claimedAt = it.claimedBy ? it.updatedAt : undefined;
+      saveNote(it);
+      return ok(out);
+    }
     if (parts[2] === "split" && m === "POST") {
       if (it.status !== "working") throw bad("split: the note is not in Working", 409);
       return ok({ agent: it.agent, helpers: split(it, b.parts) });
@@ -755,12 +816,15 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
 
   // A bridge job shown in the panel like a note (the auto-correction after a build): Working with
   // short steps, then a closing line. Its agent is outside AGENTS, so it holds no agent slot, and
-  // it is never pending nor unread, so the watcher does not hand it to Claude.
+  // it is never pending nor unread, so the watcher does not hand it to Claude. It is claimed and
+  // finished by the bridge, not through claim() / finish(): its before and after pictures (the
+  // panel's thumbnail needs both) are taken here.
   function job({ title, node, fileName = null }) {
     const it = create({ note: title, nodes: node ? [node] : [], fileName });
     Object.assign(it, { status: "working", agent: "auto", progress: [] });
     saveNote(it);
     changed();
+    shoot(it, "before");
     let open = true;
     return {
       step(text) {
@@ -774,6 +838,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
         if (!open || !find(it.id)) return;
         open = false;
         message(it, { from: "claude", text, status: "done" });
+        shoot(it, "after");
       },
     };
   }

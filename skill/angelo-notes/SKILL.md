@@ -14,7 +14,7 @@ Notes come from the Angelo panel in Figma (text, target layers, files, @mentions
 
 1. Load every `angelo` tool in one `ToolSearch` (`+angelo`), now and again after each compaction, so no note pays for it.
 2. `note_get`; handle open notes oldest first.
-3. Watch: `Monitor` on `node bridge/src/watch.mjs` (from the angelo repo, timeout_ms 1800000, description "notes Angelo"). Each new note, follow-up or message arrives as one JSON line: `note` (id, targets, options) and, for a new note, `read` (path of the Angelo read of its first target, still the last read, so `angelo_apply` works on it) plus `tree` when the target is short. The watcher claims each new note (Working), stores its before picture, publishes your skills and models to the panel. At expiry re-arm silently; never stop it on your own. Without Monitor: `note_get` with `wait: 280` in a loop.
+3. Channel session (`angelo_status` says `channel: on`, or a `<channel source="angelo">` message arrived): each such message is one watcher event, the note already claimed; handle it as below, then end the turn. Never arm Monitor there. Otherwise watch: `Monitor` on `node bridge/src/watch.mjs` (from the angelo repo, timeout_ms 1800000, description "notes Angelo"). Each new note, follow-up or message arrives as one JSON line: `note` (id, targets, options) and, for a new note, `read` (path of the Angelo read of its first target, still the last read, so `angelo_apply` works on it) plus `tree` when the target is short. The watcher claims each new note (Working), stores its before picture, publishes your skills and models to the panel. At expiry re-arm silently; never stop it on your own, except: a `replaced by a newer Claude session` status ends it for good (another session holds the notes), never re-arm it. Without Monitor: `note_get` with `wait: 280` in a loop.
 
 ## One note
 
@@ -22,7 +22,7 @@ The designer waits on every call, each costs several seconds. A simple note (dup
 
 1. Watcher note = already claimed; otherwise `note_apply` `{claim: true}`: the reply carries your agent name and the Angelo read of the target (no `angelo_read` needed).
 2. `note_get id` only when the event is not enough (files, mentions, options, thread).
-3. `{step: "..."}` before each stage of a long note, in the designer's words ("Placing 5 of 12"). Short, no tool names.
+3. `{step: "..."}` before each stage of a long note (several change calls), in the designer's words ("Placing 5 of 12"). Short, no tool names. Never on a note done in one call, page-level notes included; `finish` always rides on the last change call (each separate call costs 2-4 s of waiting).
 4. Read only what the note targets: the claim's read or the event's `read` path, else `angelo_read` on the target ids, `angelo_expand` for a chunk. Never the whole page to find one layer. `H.shot(node)` in `local_figma_use` only when the structure truly blocks you.
 5. Unclear intent:
    - choices → `{ask: {questions: [...], wait: 45}}` (answers in the reply, or later in the thread)
@@ -58,5 +58,6 @@ A new designer message is a follow-up: `note_get id`, answer the last message on
 
 - The designer's file comes first: reuse its components, variables and text styles; never hard-code a value that has a variable.
 - Change only what the note asks.
-- Permission prompts, questions and plans show in the panel while a note is Working (hooks in `bridge/hooks/`); a refusal there is final for that action.
+- Permission prompts, questions and plans show in the panel while a note is Working, only for the session on that note (it called the notes tools or runs the watcher); other sessions ask at the terminal (hooks in `bridge/hooks/`); a refusal there is final for that action.
 - Panel closed or plugin disconnected → tell the designer once in the terminal, keep waiting.
+- Tuning Angelo itself while on a note (plugin or bridge fix, web-to-figma rule, gotcha found), whatever the session's project: record it in the angelo repo (`docs/`, `skill/`) and in Angelo's brain nodes, never in the current project's memory.

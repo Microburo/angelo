@@ -1,0 +1,8 @@
+#!/bin/sh
+# Open Claude Code on the angelo repo with the Angelo notes channel on: panel notes
+# arrive in the session by themselves (no bridge to start, no watcher to arm).
+# ANGELO_CHANNEL = this pid, which exec hands to Claude Code: helpers it starts inherit the
+# variable but not the pid, so only its own angelo MCP opens the channel.
+# Claude Code asks to confirm the development channel at each launch.
+cd "/Users/superbien/Claude Projects/projects/angelo" || exit 1
+ANGELO_CHANNEL=$$ exec claude --dangerously-load-development-channels server:angelo "$@"

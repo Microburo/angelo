@@ -54,8 +54,8 @@ export function renderBadge() {
 
 // ---------- connection: bridge off / bridge on but no Claude watching / Claude ready ----------
 const HELP: Record<string, { text: string; cmd: string }> = {
-  off: { text: "Nothing connects me to this file yet. Open Claude Code, or in the Angelo folder run:", cmd: "npm run bridge" },
-  idle: { text: "I’m not watching yet. Notes wait here. To start, type in Claude Code:", cmd: "/angelo-notes" },
+  off: { text: "To connect Claude, run in a terminal:", cmd: "angelo" },
+  idle: { text: "Notes wait here. To connect Claude, run in a terminal:", cmd: "angelo" },
   ready: { text: "", cmd: "" },
 };
 
