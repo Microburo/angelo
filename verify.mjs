@@ -1300,10 +1300,19 @@ if (reconnected) {
 
   const oldPid = (await rget("/health")).pid;
   rb.kill();
-  const restarted = await poll(async () => {
-    const h = await rget("/health").catch(() => null);
-    return h?.pid && h.pid !== oldPid ? h : null;
-  }, 12000);
+  const newBridge = (ms) =>
+    poll(async () => {
+      const h = await rget("/health").catch(() => null);
+      return h?.pid && h.pid !== oldPid ? h : null;
+    }, ms);
+  // the feed relaunches the bridge only while Figma runs (a CI runner has none): then start it here,
+  // what is checked is the channel picking up the new bridge
+  let restarted = await newBridge(4000);
+  if (!restarted) {
+    const rb2 = spawn(process.execPath, [join(here, "bridge/src/server.mjs")], { env: renv, stdio: "ignore", detached: true });
+    rb2.unref();
+    restarted = await newBridge(8000);
+  }
   if (restarted?.pid) strays.add(restarted.pid);
   const afterRestart = restarted ? (await rpost("/notes", { note: "After restart", nodes: [] })).body : null;
   const pushedAfter = afterRestart ? await poll(() => mine(afterRestart.id).length, 8000) : 0;
