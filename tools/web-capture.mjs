@@ -1,6 +1,6 @@
 // Captures a rendered web page as a flat list of visual boxes (layout + computed
 // styles + text + image urls), for rebuilding it in Figma through Angelo.
-// Usage: node tools/web-capture.mjs <url> <out.json> [--width 1440] [--height 900] [--shot out.png]
+// Usage: node tools/web-capture.mjs <url> <out.json> [--width 1440] [--height 900] [--shot out.png] [--before "<js>"]
 
 import { createRequire } from "node:module";
 import { readdirSync, existsSync, writeFileSync, readFileSync } from "node:fs";
@@ -207,6 +207,13 @@ const consent = async () => {
   return false;
 };
 if (await consent()) await page.waitForNetworkIdle({ idleTime: 800, timeout: 15000 }).catch(() => {});
+
+// --before "<js>": puts an app in the state to capture (a tab picked, a panel closed), run once the page has loaded
+if (opt("--before")) {
+  await page.evaluate(opt("--before"));
+  await page.waitForNetworkIdle({ idleTime: 300, timeout: 5000 }).catch(() => {});
+  console.log("before: run");
+}
 
 // interstitials the visitor would close, hidden before anything is read or shot: a fixed modal dialog
 // over the whole viewport (chloe's country selector, its scrim dimming the hero), and a small floating

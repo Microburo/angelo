@@ -517,6 +517,39 @@ globalThis.__angeloRead = (opts = {}) => {
   const until = opts.until || Infinity;
   // background-image kept short, unless it holds a data url (an inline svg cut short no longer parses)
   const clipBg = (v) => (/url\(["']?data:/.test(v) ? v.slice(0, 200_000) : v.slice(0, 600));
+  // where a single no-repeat image layer paints inside its box [l, t, r, b], or null when it fills
+  // the box (cover / contain / a size it cannot know). A select's chevron (14px auto at
+  // calc(100% - 8px) 50%) is a 14 px icon at the right, not an image stretched over the field.
+  const bgRect = (s, img, x, y, w, h) => {
+    if (!img || /gradient\(|\),\s*url\(/.test(img) || !/^url\(/.test(img.trim()) || !/no-repeat/.test(s.backgroundRepeat)) return null;
+    const sz = s.backgroundSize.split(",")[0].trim().split(/\s+/);
+    if (/cover|contain/.test(sz[0])) return null;
+    // intrinsic size or ratio of an inline svg: width/height, else its viewBox
+    const svg = /^url\("data:image\/svg\+xml([^,]*),(.*)"\)$/.exec(img);
+    const tag = svg ? /<svg[^>]*>/.exec(/base64/.test(svg[1]) ? atob(svg[2]) : decodeURIComponent(svg[2]))?.[0] || "" : "";
+    const [iw, ih] = ["width", "height"].map((a) => +new RegExp(`\\s${a}=["']?([\\d.]+)(?:px)?["'\\s>]`).exec(tag)?.[1] || 0);
+    const vb = /viewBox=["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/.exec(tag);
+    const ratio = iw && ih ? iw / ih : vb ? +vb[1] / +vb[2] : 0;
+    // background-origin: padding-box by default, inside the borders
+    const [bl, bt] = [parseFloat(s.borderLeftWidth) || 0, parseFloat(s.borderTopWidth) || 0];
+    const [ow, oh] = /border-box/.test(s.backgroundOrigin) ? [w, h] : [w - bl - (parseFloat(s.borderRightWidth) || 0), h - bt - (parseFloat(s.borderBottomWidth) || 0)];
+    const len = (v, full) => (v === "auto" || v == null ? null : v.endsWith("%") ? (full * parseFloat(v)) / 100 : parseFloat(v));
+    let [sw, sh] = [len(sz[0], ow), len(sz[1] ?? "auto", oh)];
+    if (sw == null && sh == null) [sw, sh] = iw && ih ? [iw, ih] : [null, null];
+    else if (sh == null) sh = ratio ? sw / ratio : null;
+    else if (sw == null) sw = ratio ? sh * ratio : null;
+    if (!sw || !sh) return null;
+    // a computed position: P%, Npx or calc(P% ± Npx)
+    const at = (v, full, sv) => {
+      let pos = 0;
+      const terms = v.replace(/^calc\((.*)\)$/, "$1").replace(/\s+([+-])\s+/g, " $1").replace(/\s/g, "");
+      for (const [, n, u] of terms.matchAll(/([+-]?[\d.]+)(%|px)/g)) pos += u === "%" ? ((full - sv) * +n) / 100 : +n;
+      return pos;
+    };
+    const ox = /border-box/.test(s.backgroundOrigin) ? x : x + bl, oy = /border-box/.test(s.backgroundOrigin) ? y : y + bt;
+    const bx = ox + at(s.backgroundPositionX.split(",")[0].trim(), ow, sw), by = oy + at(s.backgroundPositionY.split(",")[0].trim(), oh, sh);
+    return [Math.max(x, bx), Math.max(y, by), Math.min(x + w, bx + sw), Math.min(y + h, by + sh)];
+  };
   let boxes = [];
   const px = (v) => Math.round(parseFloat(v) || 0);
   // the width of a space in an element's font: a word gap is rebuilt from it, not from a guess
@@ -607,6 +640,22 @@ globalThis.__angeloRead = (opts = {}) => {
       }
     }
     return lines.map((l) => ({ t: l.words.join(" "), x: Math.round(l.left + __angeloScrollX()), y: Math.round((l.top + __angeloScrollY()) * 10) / 10, w: Math.round(l.right - l.left), h: Math.round(l.h * 10) / 10, ...(l.hy && { hy: 1 }), ...(l.gaps && { gaps: l.gaps }) }));
+  };
+  const fieldLines = (el, r) => {
+    const s = getComputedStyle(el), d = document.createElement("div");
+    for (const k of ["fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariant", "lineHeight", "letterSpacing", "wordSpacing", "textTransform", "textIndent", "textAlign", "tabSize", "whiteSpace", "overflowWrap", "wordBreak", "hyphens", "direction", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"]) d.style[k] = s[k];
+    const bl = px(s.borderLeftWidth), bt = px(s.borderTopWidth);
+    Object.assign(d.style, { position: "fixed", visibility: "hidden", borderStyle: "solid", borderColor: "transparent", boxSizing: "border-box", margin: "0", left: `${r.left}px`, top: `${r.top - el.scrollTop}px`, width: `${el.clientWidth + bl + px(s.borderRightWidth)}px` });
+    if (!/^pre|break-spaces/.test(s.whiteSpace)) d.style.whiteSpace = "pre-wrap";
+    d.textContent = el.value;
+    document.body.append(d);
+    const lines = linesOf(d);
+    d.remove();
+    // what the field scrolls out of view is not painted
+    const top = r.top + __angeloScrollY() + bt, bot = r.top + __angeloScrollY() + bt + el.clientHeight;
+    const seen = lines.filter((l) => l.y >= top - 1 && l.y + l.h <= bot + 1);
+    seen.cut = seen.length < lines.length;
+    return seen;
   };
   // CSS counters in tree order, computed once and only on a page that shows one: an element's value is
   // what its ::before displays (a line number incremented on the element or on the pseudo itself)
@@ -780,17 +829,8 @@ globalThis.__angeloRead = (opts = {}) => {
     // the box and the clip
     let [l, t, rr, bb] = [x, y, x + w, y + h];
     // at auto, an svg's own size (a select's 8 px arrow, stretched to its 30 px box otherwise)
-    const svgSrc = ps.backgroundSize.split(",")[0].trim().startsWith("auto") && /^url\("data:image\/svg\+xml([^,]*),(.*)"\)$/.exec(pimg || "");
-    const svgTag = svgSrc ? /<svg[^>]*>/.exec(/base64/.test(svgSrc[1]) ? atob(svgSrc[2]) : decodeURIComponent(svgSrc[2]))?.[0] || "" : "";
-    const [svgW, svgH] = ["width", "height"].map((a) => new RegExp(`\\s${a}=["']?([\\d.]+)(?:px)?["'\\s>]`).exec(svgTag)?.[1]);
-    const size = svgW && svgH ? [null, svgW, "px", svgH, "px"] : /^([\d.]+)(px|%) ([\d.]+)(px|%)$/.exec(ps.backgroundSize);
-    if (pimg && !pbg && !psides.some(Boolean) && size && /no-repeat/.test(ps.backgroundRepeat)) {
-      const [sw, sh] = [size[2] === "%" ? (w * size[1]) / 100 : +size[1], size[4] === "%" ? (h * size[3]) / 100 : +size[3]];
-      const at = (v, full, s) => (v.endsWith("%") ? ((full - s) * parseFloat(v)) / 100 : parseFloat(v) || 0);
-      const [px0, py0] = ps.backgroundPosition.split(",")[0].trim().split(/\s+/);
-      const bx = x + at(px0, w, sw), by = y + at(py0 ?? "50%", h, sh);
-      [l, t, rr, bb] = [Math.max(l, bx), Math.max(t, by), Math.min(rr, bx + sw), Math.min(bb, by + sh)];
-    }
+    const painted = !pbg && !psides.some(Boolean) && bgRect(ps, pimg, x, y, w, h);
+    if (painted) [l, t, rr, bb] = painted;
     [l, t, rr, bb] = [Math.max(l, clip.l), Math.max(t, clip.t), Math.min(rr, clip.r), Math.min(bb, clip.b)];
     if (rr - l < 1 || bb - t < 1) return;
     [x, y, w, h] = [l, t, rr - l, bb - t];
@@ -1025,6 +1065,10 @@ globalThis.__angeloRead = (opts = {}) => {
     // a hard break kept through whitespace collapsing: a marker until the text is collapsed
     const brk = (n) => "\0".repeat(breaks.get(n) || 0);
     const hard = (t) => t.replace(/ ?(\0+) ?/g, (m, z) => "\n".repeat(z.length));
+    // white-space: pre / pre-wrap / pre-line keeps the text's own line breaks (a mail body, a
+    // textarea's value): each one a hard-break marker, the rest collapsed as usual
+    const keeps = (e) => { const s = getComputedStyle(e); return /^pre|break-spaces/.test(s.whiteSpace) || /preserve/.test(s.whiteSpaceCollapse || ""); };
+    const flat = (t, e) => (e && keeps(e) ? t.replace(/^\s*\n|\n\s*$/g, "").split(/\r?\n/).map((l) => l.replace(/[^\S\u00a0\u202f]+/g, " ").trim()).join("\0") : t.replace(/[^\S\u00a0\u202f]+/g, " "));
     // a list whose inline-block items each sit on their own line, or in CSS columns (gov.uk footer),
     // is not a paragraph: one text per item
     const listed = /^(ul|ol)$/.test(tag) && el.children.length > 1 && (/^\d/.test(cs.columnCount) || new Set([...el.children].map((c) => Math.round(c.getBoundingClientRect().top))).size === el.children.length);
@@ -1052,10 +1096,12 @@ globalThis.__angeloRead = (opts = {}) => {
     // arrow button's label, a 1 px span) is not painted
     const slotHidden = (n) => { for (let e = n.assignedSlot?.parentElement; e; e = e.parentElement) if (srOnly(getComputedStyle(e), e.getBoundingClientRect())) return true; return false; };
     // collapsed like CSS white-space: a no-break space (U+00A0, U+202F) is kept, it binds words on a line
-    let ownText = pieces ? hard(pieces.map((n) => brk(n) + n.textContent).join("").replace(/[^\S\u00a0\u202f]+/g, " ").trim()) : [...el.childNodes]
+    let ownText = pieces ? hard(pieces.map((n) => brk(n) + flat(n.textContent, n.parentElement)).join("").replace(/[^\S\u00a0\u202f]+/g, " ").trim().replace(/^\0+|\0+$/g, "")) : [...el.childNodes]
       .filter((n) => n.nodeType === 3 && n.textContent.trim() && !slotHidden(n))
-      .map((n) => n.textContent.replace(/[^\S\u00a0\u202f]+/g, " ").trim())
+      .map((n) => hard(flat(n.textContent, n.parentElement).trim().replace(/^\0+|\0+$/g, "")))
       .join(" ");
+    // a textarea paints its value (typed or set by script), not its initial text node
+    if (tag === "textarea" && el.value) ownText = hard(flat(el.value, el));
     // an icon-font glyph: an empty element whose ::before / ::after content is one private-use char
     // (oatly <i class="Icon …">, font oatly-icons) is drawn as text in that font
     let glyphCs = null;
@@ -1510,7 +1556,7 @@ globalThis.__angeloRead = (opts = {}) => {
           const se = n.assignedSlot || n.parentElement;
           const pcs = getComputedStyle(se);
           const font = fontOf(pcs, [pcs.backgroundClip, pcs.webkitBackgroundClip].some((v) => /\btext\b/.test(v || "")), se);
-          let text = n.textContent.replace(/[^\S\u00a0\u202f]+/g, " ");
+          let text = flat(n.textContent, se).replace(/\0/g, "\n");
           const prev = runs[runs.length - 1];
           if (prev && breaks.has(n)) { prev.text = prev.text.replace(/ $/, ""); text = "\n".repeat(breaks.get(n)) + text.replace(/^ /, ""); }
           if (!prev || prev.text.endsWith(" ")) text = text.replace(/^ /, "");
@@ -1573,7 +1619,16 @@ globalThis.__angeloRead = (opts = {}) => {
       b.tx = Math.round(br.left + __angeloScrollX() + px(bcs.borderLeftWidth) + px(bcs.paddingLeft));
       b.tw = Math.round(blk.clientWidth - px(bcs.paddingLeft) - px(bcs.paddingRight));
       // a textarea's text starts under its padding: without a line, the layout would stick it to the top of the box
-      if (tag === "textarea" && !b.lines) b.lines = [{ t: b.text, x: b.tx, y: Math.round((br.top + __angeloScrollY() + px(bcs.borderTopWidth) + px(bcs.paddingTop)) * 10) / 10, w: b.tw, h: Math.round(px(b.font?.size) * 1.2 || 15) }];
+      // its lines: its value laid out again in a hidden copy of its content box (a field has no text node to measure)
+      if (tag === "textarea" && !b.lines && el.value) b.lines = fieldLines(el, r);
+      // (scrolled-out lines are not painted: the text is the visible lines, each ending where the field broke it)
+      // (a blank line has no word, so no line of its own: the gap it leaves gives it back)
+      if (b.lines?.cut && b.lines.length) {
+        const pitch = px(getComputedStyle(el).lineHeight) || Math.min(...b.lines.slice(1).map((l, i) => l.y - b.lines[i].y).filter((d) => d > 0), Infinity);
+        b.text = b.lines.map((l, i) => (i ? "\n".repeat(Math.max(1, Math.round((l.y - b.lines[i - 1].y) / (pitch < Infinity ? pitch : l.h)))) : "") + l.t).join("");
+        delete b.runs;
+      }
+      if (tag === "textarea" && !b.lines?.length) b.lines = [{ t: b.text, x: b.tx, y: Math.round((br.top + __angeloScrollY() + px(bcs.borderTopWidth) + px(bcs.paddingTop)) * 10) / 10, w: b.tw, h: Math.round(px(b.font?.size) * 1.2 || 15) }];
       // a text cut by its own block: one line with text-overflow: ellipsis, or N lines with -webkit-line-clamp
       // (the browser still lays out the hidden part; Figma truncates the full text itself)
       const clamp = parseInt(bcs.webkitLineClamp) || 0;
@@ -1603,6 +1658,16 @@ globalThis.__angeloRead = (opts = {}) => {
     const mt = px(cs.marginTop);
     if (mt < 0) b.mt = Math.round(mt * 10) / 10;
     boxes.push(b);
+    // a no-repeat image smaller than its box (a select's chevron, an icon at the left of a field):
+    // a layer of its own at its painted rect, first in the box, under its content
+    if (b.bgImg && !b.tile && !b.crop) {
+      const q = bgRect(cs, b.bgImg, r.left, r.top, r.width, r.height);
+      if (q && (q[2] - q[0] < r.width - 1 || q[3] - q[1] < r.height - 1)) {
+        const [l, t, rr, bb] = [Math.max(q[0], clip.l), Math.max(q[1], clip.t), Math.min(q[2], clip.r), Math.min(q[3], clip.b)];
+        if (rr - l >= 1 && bb - t >= 1) boxes.push({ id: boxes.length, p: id, tag: "::background", x: Math.round(l + __angeloScrollX()), y: Math.round(t + __angeloScrollY()), w: Math.round(rr - l), h: Math.round(bb - t), bgImg: b.bgImg, ...(b.fx && { fx: b.fx }) });
+        delete b.bgImg;
+      }
+    }
     for (const k of svgTexts) boxes.push({ id: boxes.length, p: b.p, ...k });
     // a paragraph's inline chips: fill and border only, pinned under its text (z -1)
     if (pieces) for (const c of el.querySelectorAll("*")) {

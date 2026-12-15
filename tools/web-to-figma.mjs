@@ -34,7 +34,7 @@ const caseDir = () => {
 };
 const out = given ? dirname(given) : opt("--out", caseDir());
 // everything else goes to web-build as is
-const OWN = ["--file", "--out", "--capture", "--home", "--part", "--width", "--only"];
+const OWN = ["--file", "--out", "--capture", "--home", "--part", "--width", "--only", "--before"];
 // --home <frame name> --part "A + B": the picked sections, rebuilt in the full-page frame of that name when it holds them
 const parts = (opt("--part") || "").split(" + ").map((s) => s.trim()).filter(Boolean);
 const name = opt("--name", mobile ? `${host} · ${view}` : host);
@@ -74,7 +74,7 @@ try {
       writeFileSync(cap, JSON.stringify(data));
     }
   } else {
-    node("web-capture.mjs", url, cap, "--shot", join(out, "page.jpg"), "--width", String(view), ...(parts.length ? ["--part", parts.join(" + ")] : []), ...(opt("--exclude") ? ["--exclude", opt("--exclude")] : []), ...(opt("--only") ? ["--only", opt("--only")] : []));
+    node("web-capture.mjs", url, cap, "--shot", join(out, "page.jpg"), "--width", String(view), ...(parts.length ? ["--part", parts.join(" + ")] : []), ...(opt("--exclude") ? ["--exclude", opt("--exclude")] : []), ...(opt("--only") ? ["--only", opt("--only")] : []), ...(opt("--before") ? ["--before", opt("--before")] : []), ...(opt("--height") ? ["--height", opt("--height")] : []));
     console.log(`capture at ${ms()}`);
   }
   // what the page shows but the capture lacks, said before the build (both capture paths)

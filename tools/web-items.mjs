@@ -100,7 +100,11 @@ export function selectItems(cap, { height = cap.height, exclude = null, drop = [
       // a url's quotes may be CSS-escaped inside it (an inline svg: xmlns=\"…\")
       const src = b.img && b.img !== "svg" ? b.img : (/url\((?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^)]+))\)/.exec(b.bgImg || "") || []).slice(1).find(Boolean)?.replace(/\\(["'\\])/g, "$1");
       const tiled = src && !b.img && b.tile ? tileSvg(src, b) : null;
+      // an inline svg painted as a background layer of its own (a select's chevron, a field's search
+      // icon): its markup is at hand, so a drawing at its painted size, not a picture slot
+      const drawn = !tiled && src && b.tag === "::background" ? inlineSvg(src, b) : null;
       if (tiled) { o.svg = tiled; delete o.tile; }
+      else if (drawn) o.svg = drawn;
       else if (src) o.src = src;
       if (b.text) {
         o.text = cased(b.text, b.font.transform);
@@ -156,6 +160,18 @@ function tileSvg(src, b) {
   let g = "";
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) g += `<g transform="translate(${r((tw >= b.w - 1 ? x0 : bx) + i * tw)} ${r(by + j * th)}) scale(${r(tw / vw)} ${r(th / vh)})">${inner}</g>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${r(b.w)}" height="${r(b.h)}" viewBox="0 0 ${r(b.w)} ${r(b.h)}">${g}</svg>`;
+}
+
+// An inline svg data url as markup sized to the box it paints (its own width / height replaced: a
+// viewBox-only chevron would come in at the viewBox size)
+function inlineSvg(src, b) {
+  const m = /^data:image\/svg\+xml([^,]*),(.*)$/s.exec(src);
+  if (!m) return null;
+  let t;
+  // (base64 read with atob: this module also runs in the plugin, without Buffer)
+  try { t = /base64/.test(m[1]) ? (typeof atob === "function" ? atob(m[2]) : "") : decodeURIComponent(m[2]); } catch { return null; }
+  if (!/<svg\b[^>]*viewBox=/i.test(t)) return null;
+  return t.replace(/<svg\b[^>]*>/i, (tag) => tag.replace(/\s(width|height)=(['"])[^'"]*\2/g, "").replace(/^<svg\b/i, `<svg width="${b.w}" height="${b.h}"`));
 }
 
 // A rule drawn by a horizontally repeated gradient (dotted line: 8 px tile, hard stop at 10 %, a

@@ -20,6 +20,7 @@ import { writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bridgeCall } from "../bridge/src/client.mjs";
 
 const ROOT = resolve(fileURLToPath(import.meta.url), "../..");
 const args = process.argv.slice(2);
@@ -131,6 +132,14 @@ const hint = (name, input = {}) => {
   return `${short}${detail ? ` · ${String(detail).split("\n")[0].slice(0, 90)}` : ""}`;
 };
 
+// A headless Claude that ends is tied to no note in Working, so nothing tells the plugin it is gone:
+// its cursor would wander over the page for the plugin's whole linger (90 s after its last call),
+// well after the correction is reported done. It leaves with its agent, unless a note in Working
+// holds that name (releaseIdle).
+const BRIDGE = `http://127.0.0.1:${process.env.ANGELO_PORT || 8787}`;
+const releaseCursor = (name) =>
+  bridgeCall(BRIDGE, "/rpc", { method: "POST", body: { method: "exec", params: { code: `H.releaseIdle(${JSON.stringify(name)}); return 1;`, quiet: true } }, timeout: 5000 }).catch(() => {});
+
 // one headless Claude; `name` prefixes its progress lines when several run
 const run = (prompt, name) =>
   new Promise((done) => {
@@ -164,7 +173,10 @@ const run = (prompt, name) =>
       }
     });
     child.stderr.on("data", (chunk) => process.stderr.write(chunk));
-    child.on("close", (code) => done({ name, report, failed: failed || (code !== 0 ? `exit ${code}` : null) }));
+    child.on("close", async (code) => {
+      await releaseCursor(name || "main");
+      done({ name, report, failed: failed || (code !== 0 ? `exit ${code}` : null) });
+    });
   });
 
 const runs = await Promise.all(split ? groups.map((g, i) => run(promptFor(g.lines, AGENTS[i], g), AGENTS[i])) : [run(promptFor(issues), null)]);

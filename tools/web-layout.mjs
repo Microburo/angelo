@@ -162,7 +162,7 @@ const textNode = (s0) => {
   // the runs keep the captured line height, unrounded: the build writes it as the ratio the page set
   // (115 % of every size), Figma hugs a single line at the whole pixel computed above
   // a first-line offset is an indent only in a left-aligned text (centred lines all start inside)
-  return { k: "text", id: s.id, x, y, w, h, n, br, trim, align, lx: l0 ? l0.x : x, indent: l0 && align === "LEFT" && !s.font.hang ? Math.max(0, Math.round(l0.x - x)) : 0, hang: s.font.hang, runs, op: s.op, blend: s.blend, trunc: s.trunc, inField: !!s.inField && align === "LEFT" };
+  return { k: "text", id: s.id, x, y, w, h, bw: own ? undefined : s.tw ?? s.w, n, br, trim, align, lx: l0 ? l0.x : x, indent: l0 && align === "LEFT" && !s.font.hang ? Math.max(0, Math.round(l0.x - x)) : 0, hang: s.font.hang, runs, op: s.op, blend: s.blend, trunc: s.trunc, inField: !!s.inField && align === "LEFT" };
 };
 // a text whose box is its content (auto width): one line, or short lines broken by hand
 // (a truncated one keeps its block's width: Figma cuts it with an ellipsis; an input's placeholder spans its
@@ -692,7 +692,10 @@ function arrange(f) {
   f.gap = 0;
   const between = f.flex?.justify === "space-between";
   if (dir === "V") {
-    const off = ns.map((k) => [k.x - cx0, cx1 - (k.x + k.w)]);
+    // a wrapped left-aligned text reaches its block's side, not its widest line's end (a ragged
+    // right edge 20 px short): fixed at that line, it no longer follows its card once it stretches
+    const right = (k) => k.x + (k.k === "text" && k.align === "LEFT" && k.n > 1 && !hugs(k) && k.bw > k.w ? k.bw : k.w);
+    const off = ns.map((k) => [k.x - cx0, cx1 - right(k)]);
     // a one-line text keeps auto width: stretched, the Figma font's few extra px wrap it
     // one overflowing both sides (a tab row scrolled inside a clipping box) keeps its width: filling, it shrinks
     ns.forEach((k, i) => { if (!hug && Math.abs(off[i][0]) <= T && Math.abs(off[i][1]) <= T && k.k !== "svg" && !hugs(k)) k.sw = "FILL"; });
@@ -833,6 +836,26 @@ function markFields(n) {
     n.pad[0] = n.pad[2] = 0;
     n.kids[0].part = "text";
     n.kids[0].sw = "FILL";
+    return;
+  }
+  // a field painting its own icon as a background layer (a select's chevron, a search icon left of the
+  // value): its value plus that drawing, flat, centred on the field (a value with no line box sits at
+  // the field's top: laid out as any row, it top-aligns and the icon gets a padded wrap)
+  const own = n.k === "frame" && /^(input|select)$/.test(n.tag || "") && painted(n) && !n.img && n.kids.every((k) => !k.abs) && n.kids.flatMap((k) => unwrap(k, true));
+  if (own && own.filter((k) => k.k === "text").length === 1 && own.length > 1 && own.every((k) => k.k === "text" || ((k.k === "svg" || k.k === "img") && k.h <= n.h))) {
+    const flat = [...own].sort((a, b) => a.x - b.x), value = flat.find((k) => k.k === "text"), at = flat.indexOf(value);
+    const L = flat.slice(0, at), R = flat.slice(at + 1);
+    // (the value ends where the field's padding starts: its box, not its few words)
+    const vEnd = n.x + n.w - (n.css?.[1] ?? 0) - (n.border?.w || 0);
+    asField(n, n.tag);
+    const end = R.length ? R[R.length - 1].x + R[R.length - 1].w : vEnd;
+    n.pad = [0, Math.max(0, Math.round(n.x + n.w - end)), 0, Math.max(0, Math.round(flat[0].x - n.x))];
+    n.gap = Math.max(0, Math.round(L.length ? value.x - (L[L.length - 1].x + L[L.length - 1].w) : R.length ? R[0].x - vEnd : 0));
+    for (const k of L) k.part = "left";
+    for (const k of R) k.part = "right";
+    value.part = "text";
+    value.sw = "FILL";
+    n.kids = flat;
     return;
   }
   if (!painted(n) || n.img || n.dir !== "H" || n.kids.some((k) => k.abs)) return;
@@ -1020,7 +1043,8 @@ function sign(n) {
   // an image background is content too
   n.leaves = n.k === "frame" ? n.kids.reduce((a, k) => a + k.leaves, n.img ? 1 : 0) : 1;
   // a fixed size can't be overridden on an instance sublayer (Figma ignores the resize): part of the variant
-  const dims = n.k !== "frame" && n.k !== "text" ? "|" + (n.sw === "FIXED" ? Math.round(n.w) : "") + "x" + (n.sh === "FIXED" ? Math.round(n.h) : "") : "";
+  // (a text too: a fixed width written on an instance's text layer stays the main's — 342 kept for 662 —, only FILL / HUG pass)
+  const dims = n.k !== "frame" && n.k !== "text" ? "|" + (n.sw === "FIXED" ? Math.round(n.w) : "") + "x" + (n.sh === "FIXED" ? Math.round(n.h) : "") : n.k === "text" && n.sw === "FIXED" ? "|" + Math.round(n.w) : "";
   n.sig = hash(s + dims);
   // family: the same block once absolute extras (an icon over a headline…) are set aside: one component
   if (n.k === "text") n.fam = hash(s.replace("|i|", "||")); // a first-line indent makes room for an inline icon
@@ -1545,6 +1569,12 @@ export function layoutTree(cap, items) {
   // (a padded wrapper shares its kid's family: the kid is the component, not it)
   const more = (n) => { for (const k of n.kids || []) { if (k.k === "frame" && !k.wrap && !P.has(k) && nested.has(k.fam)) { picked.push(k); P.add(k); } more(k); } };
   for (const n of [...picked]) more(n);
+  // Text alone is never a component (designer's rule: exceptional at most): a bare text, or an
+  // unpainted frame holding only texts (a caption group, a nav's text links), stays plain layers
+  // with its text style. A painted frame (badge, button, field) or one holding a drawing stays one.
+  const painted = (n) => n.bg || n.grad || n.border || n.shadow || n.blur || n.img;
+  const textOnly = (n) => n.k === "text" || (n.k === "frame" && !painted(n) && !n.btn && !n.field && (n.kids || []).length > 0 && n.kids.every(textOnly));
+  for (let i = picked.length - 1; i >= 0; i--) if (!picked[i].lm && textOnly(picked[i])) { P.delete(picked[i]); picked.splice(i, 1); }
   // a family picked only once (its other occurrences sit inside a block of their own): nothing repeats
   // (an icon met once in a repeated block stays one: another occurrence swaps to it, a plain drawing can't be overridden)
   const picks = new Map();

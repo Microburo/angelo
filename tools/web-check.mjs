@@ -63,6 +63,10 @@ for (const name of cases) {
   check("no shot taken mid-animation", !moving.length, `${moving.length} : ${moving.slice(0, 3).map((b) => b.hint || b.id).join(" · ")}`);
   const blank = cap.boxes.filter((b) => b.dec === 0 && !b.img);
   check("no undecoded image left without a source", !blank.length, `${blank.length} : ${blank.slice(0, 3).map((b) => b.hint || b.id).join(" · ")}`);
+  // a background image painted by an element (select chevron) is drawn at its css size and
+  // position: its child box stays inside the element, never stretched to it
+  const bgs = cap.boxes.filter((b) => b.tag === "::background" && byId.get(b.p)).filter((b) => { const p = byId.get(b.p); return b.w * b.h >= p.w * p.h * 0.9 && p.w * p.h > 2500; });
+  check("no background image stretched to its element", !bgs.length, `${bgs.length} : ${bgs.slice(0, 3).map((b) => byId.get(b.p).hint || b.p).join(" · ")}`);
   const images = items.filter((i) => i.src).length;
   check(`images ≥ ${ex.images ?? 0}`, images >= (ex.images ?? 0), `${images}`);
   // paint order of the built tree: a text under an opaque box painted after it is invisible in Figma
@@ -228,17 +232,25 @@ if (!only.length) {
   scan(root);
   const off = [];
   const apart = [];
-  let fields = 0, inputs = 0;
+  const iconed = [];
+  let fields = 0, inputs = 0, withIcon = 0;
   for (const p of paths) {
     const cap = JSON.parse(readFileSync(p, "utf8"));
     const { root: tree, comps } = layoutTree(cap, selectItems(cap, {}).map(({ src, ...o }) => (src ? { ...o, img: true } : o)));
     const page = [];
+    // a field painting its own icon (::background: a select's chevron, a search icon): flat value +
+    // icon, centred, never the icon in a padded wrap beside a top-aligned value
+    const bgOf = new Set(cap.boxes.filter((b) => b.tag === "::background").map((b) => b.p));
     const walk = (n) => {
       if (!n || typeof n !== "object") return;
       if (Array.isArray(n)) return n.forEach(walk);
       if (n.k === "frame" && /^(input|select)$/.test(n.tag || "") && n.kids.length === 1 && n.kids[0].k === "text") {
         fields++;
         if ((n.dir === "H" ? n.align : n.justify) !== "CENTER" || n.sh === "HUG") off.push(`${p.slice(root.length + 1)} ${n.id}`);
+      }
+      if (n.k === "frame" && /^(input|select)$/.test(n.tag || "") && bgOf.has(n.id) && n.h <= 64) {
+        withIcon++;
+        if (!n.field || n.align !== "CENTER" || n.kids.some((k) => k.k !== "text" && k.k !== "svg" && k.k !== "img")) iconed.push(`${p.slice(root.length + 1)} ${n.id}`);
       }
       if (n.field) page.push(n);
       walk(n.kids);
@@ -252,6 +264,8 @@ if (!only.length) {
   }
   console.log(`\n${off.length ? "FAIL" : "ok  "} one-line fields centered: ${fields} of ${paths.length} captures${off.length ? ` — ${off.length} : ${off.slice(0, 5).join(" · ")}` : ""}`);
   if (off.length) failed++;
+  console.log(`${iconed.length ? "FAIL" : "ok  "} fields with a background icon flat and centered: ${withIcon}${iconed.length ? ` — ${iconed.length} : ${iconed.slice(0, 5).join(" · ")}` : ""}`);
+  if (iconed.length) failed++;
   console.log(`${apart.length ? "FAIL" : "ok  "} a single Input per page: ${inputs} fields${apart.length ? ` — ${apart.length} : ${apart.slice(0, 5).join(" · ")}` : ""}`);
   if (apart.length) failed++;
 }
