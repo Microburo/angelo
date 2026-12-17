@@ -9,15 +9,15 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { isSimple, noteLine } from "./note-line.mjs";
-import { figmaRunning } from "./client.mjs";
+import { claudeSession, figmaRunning } from "./client.mjs";
 
 const HOLD = 280000;
 // A short target goes inline (its tree section only), so a simple note needs no file read.
 const INLINE_TREE = 1500;
 // Carried by a simple note's event: the designer waits on every extra call, and a long session
-// may not have the skill in mind any more.
+// may not have the skill in mind any more. Only when the event carries the whole target (its tree
+// inlined): a page-level note or a large target needs a look first, whatever its text.
 const FAST = "event is complete: no note_get, no check; one change call with note + finish, then end the turn";
-const FAST_PAGE = "no selection: when the target is known from the conversation, one change call with note + finish (no step, no note_get, no check), then end the turn";
 // The bridge restarts by itself when its source changes (a second or so): that is retried
 // quietly. Only a bridge still away after QUIET is reported, once, and started again here,
 // unless Figma is closed (the bridge stops with it, on purpose).
@@ -70,7 +70,7 @@ export function startFeed({ client, onNote, onStatus = () => {}, receiver = `fee
   async function claim(it) {
     let got;
     try {
-      got = await call(`/notes/${it.id}/claim`, { receiver }, 150000);
+      got = await call(`/notes/${it.id}/claim`, { receiver, session: claudeSession() }, 150000);
     } catch (error) {
       if (/agents busy/.test(error.message)) return null;
       return { agent: "main", read: null };
@@ -125,9 +125,9 @@ export function startFeed({ client, onNote, onStatus = () => {}, receiver = `fee
             read = got.read;
             seen[it.id] = "claimed";
           } else seen[it.id] = it.userAt || it.updatedAt;
-          // no read (a page-level note, no layer selected): same single call, the target found in it
-          const fast = isSimple(it) && it.status === "working" ? { fast: read ? FAST : FAST_PAGE } : {};
-          onNote({ id: String(it.id), agent: it.agent, note: noteLine(it), ...(read ? { read, ...inlineTree(read) } : {}), ...fast });
+          const tree = read ? inlineTree(read) : {};
+          const fast = isSimple(it) && it.status === "working" && tree.tree ? { fast: FAST } : {};
+          onNote({ id: String(it.id), agent: it.agent, note: noteLine(it), ...(read ? { read, ...tree } : {}), ...fast });
         }
         if (items.length) saveSeen();
       } catch (error) {

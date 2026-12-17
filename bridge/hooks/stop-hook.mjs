@@ -5,9 +5,11 @@
 import { readStdin, call, transcriptTail } from "./hook-lib.mjs";
 
 // The hook runs for every Claude Code session of the machine: only one that called angelo lately
-// (a tool use in the end of its transcript) owns main's cursor. Unreadable transcript: release.
-// MCP tools, or the bridge reached over HTTP when the MCP is down (notes API, /rpc)
-const usedAngelo = (path) => transcriptTail(path, /"name":\s*"mcp__angelo__|(127\.0\.0\.1|localhost):8787/, true);
+// (a tool call in the end of its transcript) owns main's cursor. Unreadable transcript: release.
+// An angelo MCP tool call (not the tool's definition, listed in any session that loads the MCP),
+// or a command reaching the bridge over HTTP when the MCP is down (notes API, /rpc)
+const usedAngelo = (path) =>
+  transcriptTail(path, /"type":"tool_use","id":"[^"]*","name":"mcp__angelo__|"command":"(?:[^"\\]|\\.)*(127\.0\.0\.1|localhost):8787/, true);
 
 let input = {};
 try {

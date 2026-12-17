@@ -156,7 +156,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       const r = it.claimedBy;
       if (it.status !== "working" || !r || it.updatedAt !== it.claimedAt || holding.get(r)?.size) continue;
       if (t - Math.max(lastSeen.get(r) || startedAt, Date.parse(it.claimedAt)) < ORPHAN_MS) continue;
-      Object.assign(it, { status: "pending", agent: null, claimedBy: undefined, claimedAt: undefined, updatedAt: now() });
+      Object.assign(it, { status: "pending", agent: null, claimedBy: undefined, claimedAt: undefined, session: undefined, updatedAt: now() });
       saveNote(it);
       log(`note #${it.id} handed back to Pending: ${r} went away`);
       changed();
@@ -437,7 +437,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   // The note enters Working (409 when no agent is free). A fresh Pending note with a target then gets,
   // through the Figma line, the Angelo read of its first node in its agent's own read session (so it
   // voids no other agent's sid; none for a follow-up, the agent may be applying on its last read) and
-  // its "before" picture. A read that fails is reported in readError, the claim stands.
+  // its "before" picture (queued). A read that fails is reported in readError, the claim stands.
   async function claim(it, left) {
     const wasPending = it.status === "pending";
     const followUp = Boolean(it.unread);
@@ -453,9 +453,12 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
         out.readError = String(error.message || error);
       }
     }
-    try {
-      snapshot(it, "before", (await call("export", { id: target, maxPx: 1600, agent }, { agent, left })).data);
-    } catch {}
+    // The "before" picture is queued, not awaited (a large frame's export takes seconds): the
+    // Figma line runs it ahead of any write the agent sends after this claim. No `left`: the
+    // claim's caller is gone by then, the picture is still wanted.
+    call("export", { id: target, maxPx: 1600, agent }, { agent })
+      .then(({ data }) => find(it.id) && snapshot(it, "before", data))
+      .catch(() => {});
     return out;
   }
 
@@ -693,9 +696,12 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       }
     }
     if (parts[0] !== "notes") throw bad("no route", 404);
-    // panel state for hooks: is the panel open, and which note is Claude on
+    // panel state for hooks: is the panel open, and which note is Claude on (?session=: that session's own)
     if (parts[1] === "health" && m === "GET") {
-      const working = items.filter((i) => i.status === "working").sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      const session = url.searchParams.get("session");
+      const working = items
+        .filter((i) => i.status === "working" && (!session || i.session === session))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
       return ok({ ok: true, panel: panelOpen(), claude: listening(), working: working ? working.id : null, count: items.length, data: DATA });
     }
     // long poll: notes waiting or with an unread message, not in `seen` ({ id: updatedAt })
@@ -744,6 +750,8 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       // a claim on behalf of a receiver: handed back if that receiver goes away before any change
       it.claimedBy = b.receiver ? str(b.receiver, 80) : undefined;
       it.claimedAt = it.claimedBy ? it.updatedAt : undefined;
+      // the Claude Code session that took it: the hooks send that session's prompts to the panel, on this note
+      if (b.session) it.session = str(b.session, 40);
       saveNote(it);
       return ok(out);
     }

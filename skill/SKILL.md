@@ -46,7 +46,7 @@ Notation:
 
 ## Writing rules
 
-- Reuse manifest labels: `fill:c.surface.default`, `font:t.display-l`, `pad:n.space-4`. The manifest lists only referenced tokens (`# +N … not listed`); any other local variable/style is writable by its slug; `angelo_read` with `manifest:"full"` lists them all. A raw number on a bound field **unbinds** it: only on purpose.
+- Reuse manifest labels: `fill:c.surface.default`, `font:t.display-l`, `pad:n.space-4`. The manifest lists only referenced tokens (`# +N … not listed`); any other local variable/style is writable by its slug; `angelo_read` with `manifest:"full"` lists them all. In `local_figma_use`: `await H.style(label)` / `await H.variable(label)` (label or Figma name → the local style / variable, or null). A raw number on a bound field **unbinds** it: only on purpose.
 - `gap` / `pad` / `align` need autolayout (`row` / `col`), else refused. `size:fill,…` needs an autolayout parent.
 - Instances: `ref:(cmp.x){size:l}` switches variant (overrides survive); `ov:{label="…", icon=on}` sets instance props; INSTANCE_SWAP takes a `cmp.*` label.
 - Mass edit: `{op:"each", match:{in|type|ref|name}, props}` — filters the last read only (closed chunks included, no expand), at least one filter, 500 targets max.
@@ -54,12 +54,14 @@ Notation:
 - Reply `# applied N ops · M nodes` counts nodes really changed; `· K unchanged (already as asked)` / `no change` = props already there. Diff capped (≈ 60 lines, ≈ 1.3k tokens); the rest counted on `# N more node(s), not detailed`.
 - Nodes a write moves (children, siblings, ancestors: gap, resize in auto-layout) stay writable with no new read; past 300 the reply says `angelo_read before writing on them`.
 - Never fetch an id you did not read (`0:1` loads the whole file).
+- In `local_figma_use`, instances: `await inst.getMainComponentAsync()`, never `inst.mainComponent` (refused in dynamic-page files, error toast in Figma).
+- Any interface element present twice or more is a component: one main (states as variants, texts as TEXT props), every occurrence an instance, never copies of frames. Building anything → `figma-structured-build` rules first, notes included.
 - The designer's selection is set aside while you work in it (it shakes on screen): during every write, and for as long as your cursor stays on or inside the selected layers, reads included; it comes back by itself when the cursor leaves. In `local_figma_use`, read it via `H.selection`, never `figma.currentPage.selection` (empty meanwhile), and never set the selection back yourself.
 
 ## Live cursor — automatic
 
 Every write (`local_figma_use` or `angelo_apply`) shows the agent's cursor (labelled with the agent name, `main` by default) and gradient ring on touched nodes, no code needed. Read-only execs show nothing.
-- Up to 12 nodes the cursor stops on each; beyond, it hops with the ring following
+- Exec: up to 12 nodes the cursor stops on each; beyond, it hops with the ring following · `angelo_apply`: it glides to the first 3 targets, then the ring jumps (no glide at all when Figma is in the background)
 - Changes reach the cursor when the script yields (any `await`); a fully synchronous script shows only the closing pass (~1 s)
 - Background Figma throttles plugin timers: 500-target `each` = 1 s in front, up to 22 s behind. `quiet: true` (bridge, benches) skips the cursor: 0.6 s
 - `H.cursor()` drives it finely (staged builds, reveals); the automatic cursor then steps aside for that exec

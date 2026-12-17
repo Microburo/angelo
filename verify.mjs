@@ -27,7 +27,7 @@ const DATA = mkdtempSync(join(tmpdir(), "angelo-notes-"));
 const LOG = join(DATA, "bridge.log");
 const EXTRA = join(DATA, "version-extra.txt");
 writeFileSync(EXTRA, "1");
-const env = { ...process.env, ANGELO_PORT: PORT, ANGELO_DATA: DATA, ANGELO_LOG: LOG, ANGELO_VERSION_EXTRA: EXTRA, ANGELO_HEARTBEAT: "400", ANGELO_EXEC_TIMEOUT: "1500" };
+const env = { ...process.env, ANGELO_PORT: PORT, ANGELO_DATA: DATA, ANGELO_LOG: LOG, ANGELO_VERSION_EXTRA: EXTRA, ANGELO_HEARTBEAT: "400", ANGELO_EXEC_TIMEOUT: "1500", ANGELO_SESSION: "verify-mcp" };
 
 const results = [];
 const check = (name, pass, detail) => {
@@ -491,50 +491,77 @@ if (reconnected) {
   const answered = await fetch(`${B}/permissions/${perm.id}?wait=3000`).then((r) => r.json());
   check("15g. panel answer releases the held wait", answered.status === "answered" && answered.decision === "approve");
 
-  // Claude Code hooks: prompts go to the panel only while a note is in Working, else the terminal asks
-  const runHook = (file, input, port = PORT) =>
+  // Claude Code hooks: prompts go to the panel only for the session that claimed the note in Working, else the terminal asks
+  const runHook = (file, input, port = PORT, session = "s1") =>
     new Promise((res) => {
       const t0 = Date.now();
-      const h = spawn(process.execPath, [join(here, "bridge/hooks", file)], { env: { ...process.env, ANGELO_PORT: port } });
+      const h = spawn(process.execPath, [join(here, "bridge/hooks", file)], { env: { ...process.env, ANGELO_PORT: port, ANGELO_SESSION: session } });
       let out = "";
       h.stdout.on("data", (c) => (out += c));
       h.on("close", () => res({ out: out ? JSON.parse(out) : null, ms: Date.now() - t0 }));
       h.stdin.end(JSON.stringify(input));
     });
-  const answerNext = (kind, answer) => {
+  const answerNext = (kind, answer, seen = {}) => {
     const timer = setInterval(() => {
       const p = lastNotes()?.perms.find((x) => x.kind === kind && x.status === "pending");
       if (!p) return;
       clearInterval(timer);
+      seen.noteId = p.noteId;
       plugin2.send(JSON.stringify({ type: "perm-answer", id: p.id, ...answer }));
     }, 50);
+    return seen;
   };
   const bash = { tool_name: "Bash", tool_input: { command: "ls", description: "List files" } };
   const idle = await runHook("permission-hook.mjs", bash);
   check("15i. hook leaves the terminal asking while no note is in Working", idle.out === null, `${idle.ms} ms`);
-  await post(`/notes/${created.id}/claim`, {});
+  await post(`/notes/${created.id}/claim`, { session: "s1" });
   const safe = await Promise.all(["note_get", "note_apply", "angelo_read"].map((n) => runHook("permission-hook.mjs", { tool_name: `mcp__angelo__${n}`, tool_input: {} })));
   check("15j. note_get, note_apply and the read tools allowed without asking", safe.every((r) => r.out?.hookSpecificOutput?.decision?.behavior === "allow"));
-  // the panel answers only for the session on the note (its transcript called the notes tools)
+  // another session asks at the terminal, whatever its transcript says (notes tool calls, a channel message)
   const transcripts = mkdtempSync(join(tmpdir(), "angelo-transcript-"));
-  const onNote = join(transcripts, "on-note.jsonl");
-  const otherSession = join(transcripts, "other.jsonl");
-  writeFileSync(onNote, JSON.stringify({ type: "tool_use", name: "mcp__angelo__note_apply", input: {} }) + "\n");
-  writeFileSync(otherSession, JSON.stringify({ type: "tool_use", name: "Bash", input: { command: "ls" } }) + "\n");
-  const other = await runHook("permission-hook.mjs", { ...bash, transcript_path: otherSession });
-  check("15i2. another session (no notes call in its transcript) keeps asking at the terminal", other.out === null, `${other.ms} ms`);
-  // a channel session gets the note as a <channel> message and may finish it without any notes tool
-  const viaChannel = join(transcripts, "channel.jsonl");
-  writeFileSync(viaChannel, JSON.stringify({ type: "user", message: { role: "user", content: `<channel source="angelo" note_id="${created.id}" agent="main">\nAngelo note` } }) + "\n");
+  const lookalike = join(transcripts, "lookalike.jsonl");
+  writeFileSync(
+    lookalike,
+    [
+      { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_1", name: "mcp__angelo__note_apply", input: {} }] } },
+      { type: "user", message: { role: "user", content: `<channel source="angelo" note_id="${created.id}" agent="main">\nAngelo note` } },
+    ].map((l) => JSON.stringify(l)).join("\n") + "\n"
+  );
+  const other = await runHook("permission-hook.mjs", { ...bash, transcript_path: lookalike }, PORT, "s2");
+  check("15i2. a session that did not claim the note keeps asking at the terminal, at once", other.out === null && other.ms < 3000, `${other.ms} ms`);
+  // a later note claimed by another session: each session's prompts are tied to its own note
+  const later = await post("/notes", { note: "Later note", nodes: [{ id: "1:2", name: "Card", type: "FRAME" }], fileKey: "k1" });
+  await post(`/notes/${later.id}/claim`, { session: "s2" });
+  const seen1 = answerNext("permission", { decision: "once" });
+  const mine = await runHook("permission-hook.mjs", bash);
+  const seen2 = answerNext("permission", { decision: "once" });
+  const theirs = await runHook("permission-hook.mjs", bash, PORT, "s2");
+  await fetch(`${B}/notes/${later.id}`, { method: "DELETE" });
+  check(
+    "15i3. two sessions on two notes: each prompt goes to the panel on its own session's note",
+    mine.out?.hookSpecificOutput?.decision?.behavior === "allow" && seen1.noteId === created.id && theirs.out?.hookSpecificOutput?.decision?.behavior === "allow" && seen2.noteId === later.id,
+    `${seen1.noteId} ${seen2.noteId}`
+  );
   answerNext("permission", { decision: "once" });
-  const channel = await runHook("permission-hook.mjs", { ...bash, transcript_path: viaChannel });
-  check("15i3. a channel session on the note gets the panel's answer", channel.out?.hookSpecificOutput?.decision?.behavior === "allow", `${channel.ms} ms`);
-  answerNext("permission", { decision: "once" });
-  const once = await runHook("permission-hook.mjs", { ...bash, transcript_path: onNote });
+  const once = await runHook("permission-hook.mjs", bash);
   check("15k. permission answered in the panel allows the tool", once.out?.hookSpecificOutput?.decision?.behavior === "allow", `${once.ms} ms`);
   answerNext("question", { decision: "answer", answers: { "Which color?": "Blue" } });
-  const asked = await runHook("ask-hook.mjs", { tool_name: "AskUserQuestion", transcript_path: onNote, tool_input: { questions: [{ question: "Which color?", options: [{ label: "Blue" }] }] } });
+  const asked = await runHook("ask-hook.mjs", { tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "Which color?", options: [{ label: "Blue" }] }] } });
   check("15l. panel answers go back as AskUserQuestion input", asked.out?.hookSpecificOutput?.updatedInput?.answers?.["Which color?"] === "Blue");
+  // Stop hook: only a session that called an angelo tool releases main's cursor, not one that merely lists the tools
+  const releases = [];
+  const onRelease = (d) => {
+    const f = JSON.parse(d);
+    if (f.type === "request" && /releaseIdle/.test(JSON.stringify(f))) releases.push(f);
+  };
+  plugin2.on("message", onRelease);
+  const listsTools = join(transcripts, "lists-tools.jsonl");
+  writeFileSync(listsTools, JSON.stringify({ type: "attachment", tools: [{ name: "mcp__angelo__angelo_apply", defer_loading: true }] }) + "\n");
+  await runHook("stop-hook.mjs", { transcript_path: listsTools });
+  const quiet = releases.length;
+  await runHook("stop-hook.mjs", { transcript_path: lookalike });
+  plugin2.off("message", onRelease);
+  check("15l2. Stop hook: tool definitions in the transcript release nothing, a tool call does", quiet === 0 && releases.length === 1, `${quiet} ${releases.length}`);
   const down = await runHook("permission-hook.mjs", bash, "3078");
   check("15m. bridge down: hook stays silent and fast", down.out === null && down.ms < 3000, `${down.ms} ms`);
   plugin2.send(JSON.stringify({ type: "note-undo", id: created.id }));
@@ -666,9 +693,10 @@ if (reconnected) {
 
   const fresh = await post("/notes", { note: "claim me", nodes: card, fileKey: "k1" });
   const claimed = await post(`/notes/${fresh.id}/claim`, {});
+  for (const end = Date.now() + 4000; Date.now() < end && !(await get(`/notes/${fresh.id}`)).hasBefore; ) await wait(100);
   const after = await get(`/notes/${fresh.id}`);
   check(
-    "15p. claim returns the agent and the Angelo read in one call, and stores the before snapshot",
+    "15p. claim returns the agent and the Angelo read in one call, and stores the before snapshot (after the reply)",
     Boolean(claimed.agent) && /^angelo\/1 /.test(claimed.read || "") && after.status === "working" && after.agent === claimed.agent && after.hasBefore === true,
     `${claimed.agent} · ${String(claimed.read).slice(0, 24)} · hasBefore ${after.hasBefore}`
   );
@@ -740,6 +768,7 @@ if (reconnected) {
     /→ \w+: watch me/.test(line?.note || "") && existsSync(line?.read || "") && /^angelo\/1 /.test(readFileSync(line.read, "utf8")) && (await get(`/notes/${watched.id}`)).hasBefore === true && (await get("/models")).length > 0,
     line?.note?.slice(0, 50)
   );
+  check("15r2. the watcher's claim is tied to its Claude session", (await get("/notes/health?session=verify-mcp")).working === watched.id && (await get("/notes/health?session=nobody")).working === null);
 
   // ── 15s–15z. the two note tools: note_get and note_apply
   for (const w of await get("/notes?status=working")) await patch(w.id, { status: "done" });
@@ -760,7 +789,8 @@ if (reconnected) {
   const afterClaim = await get(`/notes/${nn.id}`);
   check(
     "15t. note_apply claim: agent name and the Angelo read of the target in one reply, before snapshot taken",
-    /working → \w+/.test(cl) && cl.includes("angelo/1 ") && cl.includes("scope:9:9") && afterClaim.hasBefore === true && afterClaim.progress?.at(-1)?.text === "Reading the hero",
+    /working → \w+/.test(cl) && cl.includes("angelo/1 ") && cl.includes("scope:9:9") && afterClaim.hasBefore === true && afterClaim.progress?.at(-1)?.text === "Reading the hero" &&
+      (await get("/notes/health?session=verify-mcp")).working === nn.id && (await get("/notes/health?session=nobody")).working === null,
     cl.split("\n")[0]
   );
   const stop = await toolErr("note_apply", { id: nn.id, ops: [{ say: "first" }, { nonsense: 1 }, { say: "never" }] });
@@ -1296,7 +1326,7 @@ if (reconnected) {
     Boolean(ch.c.getServerCapabilities()?.experimental?.["claude/channel"]) && got.length === 1 && got[0].params.content.includes(`#${viaCh.id} `) && got[0].params.content.includes("Channel me"),
     `${got.length} push(es)`
   );
-  check("19h. a page-level simple note carries the fast hint", /\nfast: no selection/.test(got[0]?.params?.content || ""), got[0]?.params?.content?.split("\n").at(-1)?.slice(0, 40));
+  check("19h. a page-level note carries no fast hint (nothing inlined to act on)", !/\nfast:/.test(got[0]?.params?.content || ""), got[0]?.params?.content?.split("\n").at(-1)?.slice(0, 40));
 
   const oldPid = (await rget("/health")).pid;
   rb.kill();

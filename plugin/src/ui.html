@@ -444,6 +444,8 @@
           <div id="helpText"></div>
           <div class="cmd" id="helpCmdRow"><code id="helpCmd"></code><button class="tl" id="helpCopy" type="button">Copy</button></div>
           <div class="row" id="helpReady" hidden><span class="dot on"></span><span class="muted">Connected</span></div>
+          <div class="row" id="helpWait" hidden><span class="muted">Another Figma window is waiting for Angelo.</span><button class="tl" id="helpRelease" type="button">Release</button></div>
+          <div class="row" id="helpBack" hidden><button class="tl" id="helpReconnect" type="button">Reconnect</button></div>
           <span class="hacts" id="hacts"><button class="tl" id="guide" type="button" title="Show the setup guide again">Guide</button><button class="ib" id="clearAll" type="button" title="Delete all notes" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 11v6" /><path d="M14 11v6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" /><path d="M3 6h18" /><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /></svg></button></span>
           <span class="hacts" id="clearAsk" hidden><span id="clearMsg"></span><button class="tl" id="clearNo" type="button">Cancel</button><button class="tl danger" id="clearYes" type="button">Delete</button></span>
         </div>
@@ -738,6 +740,18 @@
       // window Figma keeps in the background are slowed down, a worker's are not), or the window
       // coming back to the front. connect() does nothing while a socket is opening or open.
       let nextTry = 0;
+      // released: this window handed the bridge's only slot to another Figma window on the
+      // designer's click; it stays off until they ask for it back (no reconnect on focus)
+      let released = false;
+      function release() {
+        released = true;
+        if (socket && socket.readyState <= 1) socket.close(4000, "released");
+      }
+      function reconnect() {
+        released = false;
+        attempt = 0;
+        connect();
+      }
       function connect() {
         if (socket && socket.readyState <= 1) return;
         const url = URLS[attempt % URLS.length];
@@ -804,13 +818,16 @@
           for (const id of [...rows.keys()]) finish(id, false);
           step = null;
           // which link is down, not one text for every cause: 1013 = the bridge already has a
-          // plugin (Angelo open in another Figma file), 1012 = the bridge is restarting
-          downWhy = event.code === 1013 ? "already open in another file" : event.code === 1012 ? "bridge restarting…" : "no bridge";
+          // plugin (Angelo open in another Figma file; the reason names where), 1012 = the bridge
+          // is restarting, 4000 = this window released its slot
+          const taken = event.code === 1013;
+          const where = taken && /^held:/.test(event.reason || "") ? event.reason.slice(5) : "";
+          downWhy = taken ? (where ? `open in ${where}` : "already open in another file") : event.code === 4000 ? "released" : event.code === 1012 ? "bridge restarting…" : "no bridge";
           state.textContent = downWhy;
           dot.title = linkTitle();
-          if (window.Notes) Notes.connected(false);
+          if (window.Notes) Notes.connected(false, taken ? "taken" : released ? "released" : "", where);
           if (window.Onboarding) Onboarding.bridge();
-          retry(event.code === 1013 ? 3000 : event.code === 1012 ? 200 : 1000);
+          if (!released) retry(taken ? 3000 : event.code === 1012 ? 200 : 1000);
         };
 
         ws.onerror = () => {
@@ -825,7 +842,7 @@
         setTimeout(tick, delay);
       }
       function tick(now) {
-        if (socket && socket.readyState <= 1) return;
+        if (released || (socket && socket.readyState <= 1)) return;
         if (now === true || Date.now() >= nextTry) connect();
       }
       try {

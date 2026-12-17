@@ -140,7 +140,7 @@ export function renderList() {
   renderBadge();
   $("clearAll").hidden = !S.items.length;
   const list = $("list");
-  if (!S.items.length && S.connState === "off") return renderWelcome();
+  if (!S.items.length && !S.online) return renderWelcome();
   if (!S.items.length) {
     list.innerHTML = `<div class="empty">Select layers, a frame or nothing for the whole page, then write what should change.</div>`;
     S.shownCount = 0;

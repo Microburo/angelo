@@ -55,16 +55,24 @@ export function renderBadge() {
 // ---------- connection: bridge off / bridge on but no Claude watching / Claude ready ----------
 const HELP: Record<string, { text: string; cmd: string }> = {
   off: { text: "To connect Claude, run in a terminal:", cmd: "angelo" },
+  taken: { text: "Angelo is already open in another Figma tab or file. Close it there, or click Release in its panel: this one connects by itself.", cmd: "" },
+  released: { text: "Angelo was handed to another Figma window.", cmd: "" },
   idle: { text: "Notes wait here. To connect Claude, run in a terminal:", cmd: "angelo" },
   ready: { text: "", cmd: "" },
 };
 
+// file and page of the window that holds Angelo, when the bridge named them
+let holder = "";
+
 function renderHelp() {
   const h = HELP[S.connState];
   if (!h) return;
+  const text = S.connState === "taken" && holder ? `Angelo is open in ${holder}. Close it there, or click Release in its panel: this one connects by itself.` : h.text;
   $("help").hidden = false;
-  $("helpText").hidden = !h.text;
-  $("helpText").textContent = h.text;
+  $("helpText").hidden = !text;
+  $("helpText").textContent = text;
+  $("helpBack").hidden = S.connState !== "released";
+  if (S.connState !== "ready") $("helpWait").hidden = true;
   $("helpCmdRow").hidden = !h.cmd;
   $("helpCmd").textContent = h.cmd;
   $("helpReady").hidden = S.connState !== "ready";
@@ -72,19 +80,38 @@ function renderHelp() {
   $("help").classList.toggle("ready", S.connState === "ready");
 }
 
-export function setOnline(online: boolean, isClaude: boolean) {
+export function setOnline(online: boolean, isClaude: boolean, why: "" | "taken" | "released" = "", where = "") {
   S.online = online;
   S.claude = online && isClaude;
-  const state = !online ? "off" : S.claude ? "ready" : "idle";
+  const state = !online ? why || "off" : S.claude ? "ready" : "idle";
+  if (where !== holder) {
+    holder = where;
+    if (state === S.connState) renderHelp();
+  }
   if (state !== S.connState) {
     S.connState = state;
     renderHelp();
     showSetup();
-    if (state === "off") renderWelcome();
+    if (!online) renderWelcome();
     else if (!S.items.length && notesOpen) renderList();
   }
   updateSend();
 }
+
+// Another Figma window was refused the bridge's only slot: offer to hand it over. The bridge
+// repeats this every few seconds while that window keeps asking; silence hides the offer.
+let waitTimer = 0;
+export function showWaiting() {
+  if (!S.online) return;
+  $("helpWait").hidden = false;
+  clearTimeout(waitTimer);
+  waitTimer = window.setTimeout(() => ($("helpWait").hidden = true), 8000);
+}
+$("helpRelease").onclick = () => {
+  $("helpWait").hidden = true;
+  release();
+};
+$("helpReconnect").onclick = () => reconnect();
 
 $("helpCopy").onclick = () => {
   const ta = document.createElement("textarea");

@@ -8,7 +8,7 @@ import { updateSend, wholeFile } from "./compose";
 const fileKeyFromUrl = (u: string) => /figma\.com\/(?:design|file|board)\/([A-Za-z0-9]+)/.exec(u || "")?.[1] || null;
 export const effectiveKey = () => S.ctx.fileKey || fileKeyFromUrl($("fileUrl").value);
 // off: the welcome screen comes first
-export const showSetup = () => ($("setup").hidden = !!effectiveKey() || S.connState === "off");
+export const showSetup = () => ($("setup").hidden = !!effectiveKey() || !S.online);
 
 $("fileUrl").addEventListener("input", () => {
   const key = fileKeyFromUrl($("fileUrl").value);

@@ -9,7 +9,7 @@ import { loadModels, loadSkills, optionsSummary, quick, renderLibraries, showTok
 import { highlightFor, onImage, refilter, renderList } from "./list";
 import { showMentions } from "./mentions";
 import { renderPerms } from "./perms";
-import { open, setOnline } from "./shell";
+import { open, setOnline, showWaiting } from "./shell";
 import { onTargetsAdded, renderTarget, showSetup } from "./target";
 
 // messages from the plugin's main thread
@@ -57,7 +57,8 @@ function frame(f: any): boolean {
     // agents waiting for their turn in Figma (the bridge runs one call at a time)
     S.figmaWait = new Set(Array.isArray(f.waiting) ? f.waiting : []);
     if (notesOpen) renderList();
-  } else if (f.type === "note-created") settle(f.ref, null, f.id);
+  } else if (f.type === "waiting") showWaiting();
+  else if (f.type === "note-created") settle(f.ref, null, f.id);
   else if (f.type === "note-error") {
     if (!settle(f.ref, f.error)) notify(`${f.op}: ${f.error}`);
   } else if (f.type === "note-img") onImage(f);
@@ -65,12 +66,14 @@ function frame(f: any): boolean {
   return true;
 }
 
-function connected(on: boolean) {
+// why: "taken" = the bridge refused this panel, Angelo is open in another Figma window (`where`
+// names its file and page when known) · "released" = this window handed its slot over
+function connected(on: boolean, why: "" | "taken" | "released" = "", where = "") {
   if (on) return send({ type: "notes-get" });
   S.perms = [];
   renderPerms();
   failAll("bridge closed");
-  setOnline(false, false);
+  setOnline(false, false, why, where);
 }
 
 window.Notes = { frame, main, connected, quick, attach };

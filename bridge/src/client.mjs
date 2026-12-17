@@ -5,9 +5,9 @@
 // started before that existed (no `version` in /health) runs old code for good: it is the
 // one case a client ends by pid, and only when nothing is in flight on it.
 
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { codeVersion } from "./version.mjs";
 
@@ -64,6 +64,28 @@ export async function bridgeCall(base, path, options) {
 }
 
 export const figmaRunning = async () => (await run("pgrep", ["-x", "Figma"])).trim() !== "";
+
+// The Claude Code session this process belongs to: the pid of its nearest `claude` ancestor
+// (an MCP, a watcher under Monitor, a hook). A note claimed by a session carries it, so the hooks
+// send to the panel only that session's prompts. ANGELO_SESSION overrides it (tests). Null outside Claude Code.
+let session;
+export function claudeSession() {
+  if (session !== undefined) return session;
+  session = process.env.ANGELO_SESSION || null;
+  if (session) return session;
+  try {
+    const parent = new Map();
+    const name = new Map();
+    for (const row of execFileSync("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 3000 }).split("\n")) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(row);
+      if (m) parent.set(m[1], m[2]), name.set(m[1], basename(m[3].trim()));
+    }
+    for (let pid = String(process.ppid), hops = 0; pid && pid !== "0" && hops < 20; pid = parent.get(pid), hops++) {
+      if (name.get(pid) === "claude") return (session = pid);
+    }
+  } catch {}
+  return session;
+}
 
 /**
  * @param {{ role: "mcp" | "watch" | "tool", entry: string, port?: number }} options

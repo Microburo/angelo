@@ -90,6 +90,7 @@ function register(agent: string, session: Session): void {
 function selectionSummary(): Record<string, unknown> {
   const nodes = heldSelection();
   return {
+    file: figma.root.name,
     page: figma.currentPage.name,
     count: nodes.length,
     nodes: nodes.map((node) => ({

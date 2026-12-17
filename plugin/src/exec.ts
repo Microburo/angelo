@@ -14,6 +14,19 @@ import { kit } from "./kit";
 import { lintNodes } from "./lint";
 import { heldSelection } from "./selection";
 import { Patch, RevertLog } from "./write/patch";
+import { Legend } from "./serialize/legend";
+import { slug } from "./serialize/format";
+
+async function localByLabel(label: string, kind: "styles" | "vars"): Promise<BaseStyle | Variable | null> {
+  const legend = new Legend();
+  await legend.registerLocals();
+  const bare = slug(label);
+  for (const e of legend[kind].values()) {
+    const entry = e as { label: string; style?: BaseStyle; variable?: Variable };
+    if (entry.label === label || entry.label.slice(entry.label.indexOf(".") + 1) === bare) return entry.style || entry.variable || null;
+  }
+  return null;
+}
 
 const MAX_IMAGES = 6;
 const SHOT_MAX_DIM = 1024; // px, longest side by default
@@ -172,6 +185,13 @@ const makeH = (
     const vars = await figma.variables.getLocalVariablesAsync();
     return vars.filter((v) => v.name === name)[0] || null;
   },
+
+  // Local style by its Angelo label ("p.shared.gray-2-black-text", "t.font.body") or its Figma
+  // name ("Shared/Gray 2 - Black text"), or null: the labels of a read, resolved the read's way
+  style: async (label: string) => (await localByLabel(label, "styles")) as BaseStyle | null,
+
+  // Local variable by its Angelo label ("c.surface.default") or its Figma name, or null
+  variable: async (label: string) => (await localByLabel(label, "vars")) as Variable | null,
 
   // Binds a colour variable onto a node's fill
   bindFill: (node: any, variable: Variable) => {

@@ -31,6 +31,7 @@ const DRAIN_DWELL_MS = 280; // closing pass: longest rest per node
 const RUSH_MS = 600; // same, once another request is waiting behind the closing pass
 const RUSH_KEEP = 3; // nodes shown in that time (latest win)
 const VISIT_MS = 3000; // apply: past this, the ring jumps from node to node
+const VISIT_KEEP = 3; // apply: nodes (or sections) the cursor glides to and rests on; past them the ring jumps
 const REST_MS = 225; // stays on the last node before leaving
 // Then stays, working over the ring's zone, until the agent's next call takes it over or its note
 // is finished (the model thinks between calls, often longer than a few seconds)
@@ -127,6 +128,8 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
   // the node the cursor is on: a change on it again (a rename and back, a style then a fill)
   // does not glide in place and dwell a second time
   let current: SceneNode | null = null;
+  // apply: glides done so far (VISIT_KEEP)
+  let visits = 0;
 
   const show = async (n: SceneNode, maxMs: number, dwell: number) => {
     if (!cursor || n.removed) return;
@@ -243,11 +246,15 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
       if (!v) return;
       await ensure();
       if (!cursor) return;
-      const late = Date.now() - t0 > VISIT_MS;
+      // throttled timers (Figma in the background): every glide costs a full timer beat, the ring jumps
+      const late = Date.now() - t0 > VISIT_MS || visits >= VISIT_KEEP || throttled();
       if (!bulk()) {
         if (!onScreen(v) && current && onScreen(current)) return;
         if (late) cursor.ring.follow(v);
-        else if (v !== current) await show(v, STEP_MS, DWELL_MS);
+        else if (v !== current) {
+          visits++;
+          await show(v, STEP_MS, DWELL_MS);
+        }
       } else {
         // bulk: the target's section, the first time one of its nodes changes (late: the ring
         // jumps to it, it does not start hopping over the leaves)
@@ -258,6 +265,7 @@ export function autoCursor(listen: boolean, expected = 0, name = "main"): AutoCu
           cursor.ring.follow(s);
         } else if (sections.size < SECTION_MAX) {
           sections.add(s);
+          visits++;
           await show(s, STEP_MS, SECTION_DWELL_MS);
         }
       }

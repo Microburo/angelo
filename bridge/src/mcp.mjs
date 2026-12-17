@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { channelContent, noteLine } from "./note-line.mjs";
 import { startFeed } from "./feed.mjs";
 import { execFileSync } from "node:child_process";
-import { figmaRunning, makeClient } from "./client.mjs";
+import { claudeSession, figmaRunning, makeClient } from "./client.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -110,7 +110,7 @@ server.registerTool(
       "stay; one script = one undo step. In scope: `figma` + `H`: hex(h), solid(h,opacity?), byId(id)*, " +
       "find(root,name), findAll(root,predOrName), frame({layoutMode,name,spacing,padding,fills,parent}), " +
       "text(chars,{font,style,size,fills,name,parent})*, loadFonts(root)* [every font under root], " +
-      "varByName(name)*, bindFill(node,variable), shot(node,scale?)* [PNG, longest side ≤1024, max 6], " +
+      "varByName(name)*, style(label|name)* / variable(label|name)* [local style or variable from a read label like p.x or t.x, or its Figma name; null if none], bindFill(node,variable), shot(node,scale?)* [PNG, longest side ≤1024, max 6], " +
       "pause(ms)* [lets Figma repaint], cursor(name?)* → c.stage({name,width,height?,after?|x,y})* [empty root " +
       "frame shown at once], c.to(node|[x,y]), c.idle(ms), c.reveal(node), c.ring.follow(node|null), c.done() " +
       "— live agent cursor + ring, removed when the exec ends. * = async. Timeout 30 s. To read a design, " +
@@ -416,7 +416,7 @@ const CARDS = z.array(z.object({
 // One op of a note_apply batch → one reply line.
 const OPS = {
   async claim(id) {
-    const r = await api(`/notes/${id}/claim`, { method: "POST" });
+    const r = await api(`/notes/${id}/claim`, { method: "POST", body: { session: claudeSession() } });
     return [`working → ${r.agent}`, r.readError ? `read failed: ${r.readError}` : r.read].filter(Boolean).join("\n");
   },
   async split(id, parts) {

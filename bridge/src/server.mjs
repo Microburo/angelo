@@ -79,6 +79,17 @@ let pluginSince = null;
 let selection = null;
 let selectionAt = null;
 
+// Close reason for a refused second window: where Angelo is open, from the holder's last
+// selection event. A WebSocket close reason holds 123 bytes at most.
+function heldReason() {
+  const file = typeof selection?.file === "string" ? selection.file : "";
+  const page = typeof selection?.page === "string" ? selection.page : "";
+  if (!file) return "Plugin already connected";
+  let where = `“${file}”${page ? ` › ${page}` : ""}`;
+  while (Buffer.byteLength(`held:${where}`) > 123) where = where.slice(0, -2) + "…";
+  return `held:${where}`;
+}
+
 const pending = new Map();
 let nextId = 1;
 // Ids are unique to this process: the panel sends a late answer on whatever socket it
@@ -1136,9 +1147,14 @@ server.on("upgrade", (request, socket, head) => {
   sockets.handleUpgrade(request, socket, head, (ws) => {
     // One plugin at a time. Taking over the slot would let a third party
     // intercept the calls and answer with fabricated Figma results.
+    // The refused window is told where Angelo is open; the holder is told someone waits, and
+    // only a click in the holder hands the slot over (it closes its own socket).
     if (plugin && plugin.readyState === OPEN) {
       log("connection refused (plugin already connected)");
-      ws.close(1013, "Plugin already connected");
+      ws.close(1013, heldReason());
+      try {
+        plugin.send(JSON.stringify({ type: "waiting" }));
+      } catch {}
       return;
     }
 

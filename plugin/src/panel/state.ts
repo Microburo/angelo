@@ -14,7 +14,7 @@ export const S = {
   figmaWait: new Set<string>(), // agents waiting for their turn in Figma
   online: false,
   claude: false,
-  connState: "", // bridge off / on with no Claude watching / Claude ready
+  connState: "", // bridge off / taken by another Angelo / released to another Angelo / on with no Claude watching / Claude ready
   markersOn: true,
   hasCommentsToken: true,
   ready: false, // prefs received from the main thread

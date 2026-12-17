@@ -1,10 +1,16 @@
-// Nothing beyond the note line itself: no options, files, mentions or extra messages, so
-// note_get would add nothing and the note can be done in one call.
+// A note text that sends the agent elsewhere (another frame, a mail, a link, a draft) or asks for
+// a whole new screen is never a one-call note, however short.
+const ELSEWHERE = /https?:|www\.|@|e-?mail|\bmail|courriel|frame|frêne|page|brouillon|draft|source|lien|link|version|mobile|desktop|tablet|écran|screen|maquette|mockup|design (de|du|of)/i;
+const SHORT_NOTE = 120;
+
+// Nothing beyond the note line itself: no options, files, mentions or extra messages, a short
+// text that points nowhere else, so note_get would add nothing and the note can be done in one call.
 export function isSimple(it) {
   return (
     it.scope !== "file" && !(it.variations > 1) && !it.useComments && !it.model && !it.planFirst &&
     !it.skill && !it.library && !it.mentions?.length && !it.attachments?.length && !it.batchId &&
-    !it.thread.some((m) => m.from === "user")
+    !it.thread.some((m) => m.from === "user") &&
+    typeof it.note === "string" && it.note.length <= SHORT_NOTE && !ELSEWHERE.test(it.note)
   );
 }
 

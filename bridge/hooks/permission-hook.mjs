@@ -48,7 +48,7 @@ if (SAFE.test(tool)) out({ behavior: "allow" });
 // questions and plan approval go through ask-hook.mjs (PreToolUse), which can pass the answers on
 if (!tool || tool === "AskUserQuestion" || tool === "ExitPlanMode") passThrough();
 
-const note = await noteInPanel(input);
+const note = await noteInPanel();
 if (!note) passThrough();
 const { updates, label } = alwaysRule(tool, input.permission_suggestions);
 const p = await askPanel({ kind: "permission", ...describe(tool, input.tool_input), rule: label, noteId: note.id }, WAIT_MS);
