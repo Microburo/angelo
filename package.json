@@ -1,7 +1,7 @@
 {
   "name": "angelo",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Your Figma selection as compact text an AI agent reads and edits: Figma plugin, local bridge and MCP server",
   "license": "MIT",
   "author": "Microburo",
@@ -25,7 +25,7 @@
     "notes-watch": "node bridge/src/watch.mjs",
     "read": "node tools/read.mjs",
     "roundtrip": "node tools/roundtrip.mjs",
-    "verify": "node verify.mjs",
+    "verify": "node verify.mjs && node tests/bridge.mjs && node tests/plugin.mjs && node tests/panel.mjs",
     "web-check": "node tools/web-check.mjs",
     "web-lint": "node tools/web-lint.mjs",
     "web-to-figma-check": "node tools/web-to-figma-check.mjs",
