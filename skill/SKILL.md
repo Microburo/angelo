@@ -46,7 +46,7 @@ Notation:
 
 ## Writing rules
 
-- Reuse manifest labels: `fill:c.surface.default`, `font:t.display-l`, `pad:n.space-4`. The manifest lists only referenced tokens (`# +N … not listed`); any other local variable/style is writable by its slug; `angelo_read` with `manifest:"full"` lists them all. In `local_figma_use`: `await H.style(label)` / `await H.variable(label)` (label or Figma name → the local style / variable, or null). A raw number on a bound field **unbinds** it: only on purpose.
+- Reuse manifest labels: `fill:c.surface.default`, `font:t.display-l`, `pad:n.space-4`. The manifest lists only referenced tokens (`# +N … not listed`); any other local variable/style is writable by its slug; `angelo_read` with `manifest:"full"` lists them all. In `local_figma_use`: `await H.style(label)` / `await H.variable(label)` (label or Figma name → the local style / variable; null if none, an error naming the candidates if several match). A raw number on a bound field **unbinds** it: only on purpose.
 - `gap` / `pad` / `align` need autolayout (`row` / `col`), else refused. `size:fill,…` needs an autolayout parent.
 - Instances: `ref:(cmp.x){size:l}` switches variant (overrides survive); `ov:{label="…", icon=on}` sets instance props; INSTANCE_SWAP takes a `cmp.*` label.
 - Mass edit: `{op:"each", match:{in|type|ref|name}, props}` — filters the last read only (closed chunks included, no expand), at least one filter, 500 targets max.

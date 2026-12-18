@@ -8,8 +8,8 @@
 // Patch shape (newest first per key, the bridge prepends later batches):
 //   move  [{id, parentId, index, width, height}]  put back into its old parent
 //   swap  [{id, componentId, componentKey}]        old main component of an instance
-//   text  [{id, segments}]                         ranges of a text that was mixed
 //   set   [{id, props}]                            layer fields, x/y/width/height
+//   text  [{id, segments}]                         ranges of a text that was mixed, once its characters are back
 //   bind  [{id, field, variableId}]                variable bindings (null unbinds)
 //   variables [{id, name, description, valuesByMode}]
 //   remove [id]                                    nodes the write created
@@ -30,7 +30,7 @@ export const SIMPLE_PROPS = [
   "strokeAlign", "dashPattern", "fills", "strokes", "effects",
   "fontName", "fontSize", "textAlignHorizontal", "textAlignVertical", "textAutoResize", "characters",
   "description", "letterSpacing", "lineHeight", "textCase", "textDecoration",
-  "paragraphSpacing", "textTruncation", "maxLines",
+  "hyperlink", "paragraphSpacing", "textTruncation", "maxLines",
   "minWidth", "maxWidth", "minHeight", "maxHeight",
 ];
 // Style ids have async setters; '' detaches the style
@@ -109,17 +109,21 @@ function instancePropsOf(node: any): Record<string, unknown> {
 }
 
 // `textStyleId` rides along: a range edit detaches the text style, Undo links it again
-const SEG_FIELDS = ["fontName", "fontSize", "letterSpacing", "lineHeight", "textStyleId"] as const;
+const SEG_FIELDS = [
+  "fontName", "fontSize", "letterSpacing", "lineHeight", "textStyleId",
+  "textCase", "textDecoration", "hyperlink", "fills", "fillStyleId",
+] as const;
 
-/** Ranges of a text with mixed font, size or spacing (null for any other node; `always`: even when uniform now). */
+/** Ranges of a text mixed on any of these fields (null for any other node; `always`: even when uniform now). */
 function mixedSegments(node: any, always = false): any[] | null {
   if (node.type !== "TEXT") return null;
   try {
-    if (!always && !["fontName", "fontSize", "letterSpacing", "lineHeight"].some((f) => typeof node[f] === "symbol")) return null;
-    return node.getStyledTextSegments(SEG_FIELDS).map((s: any) => ({
-      start: s.start, end: s.end, fontName: s.fontName, fontSize: s.fontSize, letterSpacing: s.letterSpacing, lineHeight: s.lineHeight,
-      ...(s.textStyleId ? { textStyleId: s.textStyleId } : {}),
-    }));
+    if (!always && !SEG_FIELDS.some((f) => typeof node[f] === "symbol")) return null;
+    return node.getStyledTextSegments(SEG_FIELDS).map((s: any) => {
+      const out: any = { start: s.start, end: s.end };
+      for (const field of SEG_FIELDS) if (s[field] !== undefined) out[field] = plain(s[field]);
+      return out;
+    });
   } catch {
     return null;
   }
@@ -207,12 +211,24 @@ export class RevertLog {
     if (node && "type" in node && !this.kept.has(node.id)) this.made.set(node.id, node as SceneNode);
   }
 
+  /** Layers the write removed for good, filled by `patch()`: nothing recreates them. */
+  readonly gone: string[] = [];
+
+  private wasRemoved(id: string | null): boolean {
+    const kept = id ? this.kept.get(id) : undefined;
+    return !!kept && kept.node.removed;
+  }
+
   /** Only what differs from the before-state; null when nothing changed. */
   async patch(): Promise<Patch | null> {
     const out: Required<Patch> = { move: [], swap: [], text: [], set: [], bind: [], variables: [], remove: [] };
     for (const [id, k] of Array.from(this.kept)) {
       const node = k.node as any;
-      if (node.removed) continue;
+      if (node.removed) {
+        // An instance sublayer goes with a swap, a child with its parent: only the layer itself counts
+        if (id[0] !== "I" && !this.wasRemoved(k.parentId)) this.gone.push(id);
+        continue;
+      }
       const now = stateOf(node);
       const props: Record<string, unknown> = {};
       for (const key of Object.keys(k.props)) {
@@ -232,7 +248,7 @@ export class RevertLog {
       if (k.segments && JSON.stringify(mixedSegments(node, true)) !== JSON.stringify(k.segments)) out.text.push({ id, segments: k.segments });
       const parent = node.parent;
       const index = parent && "children" in parent ? parent.children.indexOf(node) : -1;
-      if (k.parentId && (!parent || parent.id !== k.parentId || index !== k.index)) {
+      if (k.parentId && !this.wasRemoved(k.parentId) && (!parent || parent.id !== k.parentId || index !== k.index)) {
         const fixed = !sizing("layoutSizingHorizontal") && !sizing("layoutSizingVertical");
         out.move.push({
           id,
@@ -277,11 +293,15 @@ export class RevertLog {
     }
     // Ascending index per parent, so earlier slots are filled before later ones
     out.move.sort((a, b) => a.index - b.index);
-    // Children before parents: removing a parent first would leave its children ids missing
-    out.remove = Array.from(this.made.values())
-      .filter((n) => !n.removed)
-      .map((n) => n.id)
-      .reverse();
+    // Children before parents: removing a parent first would leave its children ids missing.
+    // A layer the write removed cannot come back: what was made beside it may replace it (or hold
+    // what it held), so it stays rather than leaving the designer with neither.
+    if (!this.gone.length) {
+      out.remove = Array.from(this.made.values())
+        .filter((n) => !n.removed)
+        .map((n) => n.id)
+        .reverse();
+    }
     const empty = Object.values(out).every((list) => !list.length);
     return empty ? null : out;
   }
@@ -323,7 +343,19 @@ async function revertText(entries: Patch["text"], result: PatchResult): Promise<
         if (s.fontSize) node.setRangeFontSize(s.start, end, s.fontSize);
         if (s.letterSpacing) node.setRangeLetterSpacing(s.start, end, s.letterSpacing);
         if (s.lineHeight) node.setRangeLineHeight(s.start, end, s.lineHeight);
-        if (s.textStyleId) await node.setRangeTextStyleIdAsync(s.start, end, s.textStyleId);
+        // after the fields above, which detach it
+        if (s.textStyleId !== undefined && node.getRangeTextStyleId(s.start, end) !== s.textStyleId) {
+          await node.setRangeTextStyleIdAsync(s.start, end, s.textStyleId);
+        }
+        if (s.textCase && node.getRangeTextCase(s.start, end) !== s.textCase) node.setRangeTextCase(s.start, end, s.textCase);
+        if (s.hyperlink !== undefined && JSON.stringify(node.getRangeHyperlink(s.start, end)) !== JSON.stringify(s.hyperlink)) {
+          node.setRangeHyperlink(s.start, end, s.hyperlink);
+        }
+        if (s.textDecoration && node.getRangeTextDecoration(s.start, end) !== s.textDecoration) {
+          node.setRangeTextDecoration(s.start, end, s.textDecoration);
+        }
+        if (s.fillStyleId) await node.setRangeFillStyleIdAsync(s.start, end, s.fillStyleId);
+        else if (s.fills) node.setRangeFills(s.start, end, s.fills);
       }
       result.restored++;
     } catch (e: any) {
@@ -378,7 +410,6 @@ export async function applyPatch(patch: Patch, sameStep = false): Promise<PatchR
       result.errors.push(`${sw.id} swap: ${e.message}`);
     }
   }
-  await revertText(patch.text, result);
   for (const entry of patch.set || []) {
     const node = (await nodeOrNull(entry.id)) as any;
     if (!node) {
@@ -434,6 +465,8 @@ export async function applyPatch(patch: Patch, sameStep = false): Promise<PatchR
       result.errors.push(`${entry.id}: ${e.message}`);
     }
   }
+  // Ranges after `set`: they are positions in the characters it puts back
+  await revertText(patch.text, result);
   for (const b of patch.bind || []) {
     const node = (await nodeOrNull(b.id)) as any;
     if (!node || !("setBoundVariable" in node)) {

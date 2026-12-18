@@ -125,6 +125,13 @@ async function resolveRoots(
   return { roots: selection.slice(), label: `selection(${selection.length})` };
 }
 
+/** The page the roots are on: a target read by id may sit on another page than the open one. */
+function pageNameOf(roots: readonly SceneNode[]): string {
+  let node: BaseNode | null = roots[0] ?? null;
+  while (node && node.type !== "PAGE") node = node.parent;
+  return (node ?? figma.currentPage).name;
+}
+
 async function handleRead(params: Record<string, unknown>): Promise<unknown> {
   const budget =
     typeof params.budget === "number" && params.budget > 200
@@ -140,7 +147,7 @@ async function handleRead(params: Record<string, unknown>): Promise<unknown> {
   const warnings = await warnSection(roots, active, new Map());
   const manifest = await buildManifest(active.legend, {
     scopeLabel: label,
-    pageName: figma.currentPage.name,
+    pageName: pageNameOf(roots),
     nodeCount: result.nodeCount,
     chunkCount: result.chunkCount,
     full: result.full,
@@ -172,11 +179,11 @@ async function handleExpand(params: Record<string, unknown>): Promise<unknown> {
     const node = await nodeOf(params.id);
     if (params.quiet !== true) afterward(pointAt([node as SceneNode], agentOf(params)));
     const before = snapshot(active.legend);
-    const result = await readRoots([node as SceneNode], active);
+    const result = await readRoots([node as SceneNode], active, true);
     const addendum = await renderAddendum(active.legend, before);
     const header = `# ${params.id} · ${result.nodeCount} nodes${
       result.full ? " · detail:full" : ` · chunks:${active.chunks.size}`
-    }`;
+    }${result.truncated ? " · truncated" : ""}`;
     return {
       sid: active.sid,
       angelo: [header, result.tree, addendum].filter(Boolean).join("\n\n"),
@@ -202,7 +209,7 @@ async function handleExpand(params: Record<string, unknown>): Promise<unknown> {
   const before = snapshot(active.legend);
   const result = await expandChunk(chunk, active);
   const addendum = await renderAddendum(active.legend, before);
-  const header = `# chunk ${chunk.n} of read ${active.sid} · in #${chunk.parentId} · ${result.nodeCount} nodes`;
+  const header = `# chunk ${chunk.n} of read ${active.sid} · in #${chunk.parentId} · ${result.nodeCount} nodes${result.truncated ? " · truncated" : ""}`;
   return {
     sid: active.sid,
     angelo: [header, result.text, addendum].filter(Boolean).join("\n\n"),
@@ -247,7 +254,17 @@ async function run(request: Request): Promise<unknown> {
       // the failing line, the images taken before the throw), so it is never
       // turned into an RPC rejection here.
       if (typeof params.code !== "string") throw new Error("exec: `code` missing");
-      return deselected(() => runExec(params.code as string, params.file, params.quiet === true, params.revert === true, agentOf(params)));
+      return deselected(() =>
+        runExec(
+          params.code as string,
+          params.file,
+          params.quiet === true,
+          params.revert === true,
+          agentOf(params),
+          sessions.get(agentOf(params))?.legend,
+          typeof params.deadline === "number" && params.deadline > 0 ? params.deadline : undefined
+        )
+      );
     case "apply":
       return deselected(() => applyChecked(params));
     // Notes: a note's Undo, local fonts, text jobs, pictures for the note

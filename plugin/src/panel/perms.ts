@@ -50,7 +50,21 @@ export function renderPerms() {
   sig = now;
   const box = $("perms");
   box.hidden = !S.perms.length;
-  box.innerHTML = S.perms.map((p) => `<div class="perm" data-perm="${esc(p.id)}" data-kind="${esc(p.kind || "permission")}">${permHtml(p)}</div>`).join("");
+  // Cards already up stay as they are: a choice ticked or an answer being typed lives in them
+  const up = new Map<string, HTMLElement>([...box.querySelectorAll("[data-perm]")].map((card: HTMLElement) => [card.dataset.perm!, card]));
+  for (const p of S.perms) {
+    let card = up.get(String(p.id));
+    up.delete(String(p.id));
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "perm";
+      card.dataset.perm = p.id;
+      card.dataset.kind = p.kind || "permission";
+      card.innerHTML = permHtml(p);
+      box.append(card);
+    }
+  }
+  up.forEach((card) => card.remove());
   if (fresh) {
     notify(({ question: "Claude has a question for you", plan: "Claude made a plan for you to approve" } as Record<string, string>)[S.perms[S.perms.length - 1].kind] || "Claude needs your permission");
     if (!notesOpen) open(false);

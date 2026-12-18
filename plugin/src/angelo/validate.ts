@@ -17,7 +17,7 @@ export interface Problem {
 const NUM = /^-?\d+(\.\d+)?$/;
 const PCT = /^-?\d+(\.\d+)?%$/;
 const ID = /^I?\d+:\d+(;\d+:\d+)*$/;
-const HEXC = /^#([0-9A-F]{3}|[0-9A-F]{6}|[0-9A-F]{8})$/;
+const HEXC = /^#([0-9A-F]{3}|[0-9A-F]{6}|[0-9A-F]{8})$/i;
 const LABEL = /^[a-z][a-z0-9.\-_]*$/;
 
 const ALIGNS = new Set(["start", "center", "end", "between", "baseline"]);
@@ -73,6 +73,16 @@ function checkToken(token: Token, where: string, out: Problem[]): void {
     case "wh":
       if (!/^-?\d+(\.\d+)?x-?\d+(\.\d+)?$/.test(value)) bad("WxH expected");
       return;
+    case "min":
+    case "max":
+      if (!/^(-|\d+(\.\d+)?)x(-|\d+(\.\d+)?)$/.test(value)) bad("WxH expected, - for a free axis");
+      return;
+    case "layout":
+      if (!/^grid\(\d+x\d+,[^/,]+\/[^/,]+\)$/.test(value)) bad("grid(CxR,rowgap/colgap) expected");
+      return;
+    case "mode":
+      if (!value.split(",").every((part) => /^[a-z0-9.\-_]+=[a-z0-9.\-_]+$/.test(part))) bad("collection=mode expected");
+      return;
     case "rot":
     case "grow":
     case "pspace":
@@ -86,7 +96,7 @@ function checkToken(token: Token, where: string, out: Problem[]): void {
       }
       return;
     case "truncate":
-      if (!/^\d+$/.test(value)) bad("line count expected");
+      if (value !== "auto" && !/^\d+$/.test(value)) bad("line count or auto expected");
       return;
     case "gap":
       if (value !== "auto") {

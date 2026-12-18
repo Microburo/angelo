@@ -150,11 +150,14 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     }
     lease = receiver;
   }
+  // `claimedBy` is there only while the claim can still be handed back: the session's first own
+  // write on the note ends that. The bridge's pictures and the designer's messages do not.
+  const keepClaim = (it) => (it.claimedBy = it.claimedAt = undefined);
   setInterval(() => {
     const t = Date.now();
     for (const it of items) {
       const r = it.claimedBy;
-      if (it.status !== "working" || !r || it.updatedAt !== it.claimedAt || holding.get(r)?.size) continue;
+      if (it.status !== "working" || !r || holding.get(r)?.size) continue;
       if (t - Math.max(lastSeen.get(r) || startedAt, Date.parse(it.claimedAt)) < ORPHAN_MS) continue;
       Object.assign(it, { status: "pending", agent: null, claimedBy: undefined, claimedAt: undefined, session: undefined, updatedAt: now() });
       saveNote(it);
@@ -335,7 +338,10 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       // the watcher's dedup key: Claude's own writes (patch, progress, pictures) bump updatedAt, not this
       it.userAt = now();
       if (it.status !== "working") it.status = "pending";
-    } else it.unread = false;
+    } else {
+      it.unread = false;
+      keepClaim(it);
+    }
     if (from === "claude" && b.status) it.status = b.status;
     it.updatedAt = now();
     saveNote(it);
@@ -361,6 +367,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   function split(it, parts) {
     const busy = busyAgents(it);
     if (it.agent) busy.add(it.agent);
+    keepClaim(it);
     it.helpers = AGENTS.slice(1).filter((a) => !busy.has(a)).slice(0, Math.max(0, Math.min(4, Number(parts) || 0)));
     it.updatedAt = now();
     saveNote(it);
@@ -369,7 +376,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   }
 
   function pickAgent(it) {
-    const working = items.filter((i) => i !== it && i.status === "working" && i.agent);
+    const working = items.filter((i) => i !== it && i.status === "working" && AGENTS.includes(i.agent));
     if (it.batchId && it.batchMode === "order") {
       const mate = items.find((i) => i !== it && i.batchId === it.batchId && i.agent && i.status === "working");
       if (mate) return mate.agent;
@@ -399,6 +406,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     const old = it.patch || emptyPatch();
     it.patch = Object.fromEntries(PATCH_KEYS.map((k) => [k, [...(Array.isArray(patch[k]) ? patch[k] : []), ...(old[k] || [])]]));
     it.reverted = false;
+    keepClaim(it);
     it.updatedAt = now();
     saveNote(it);
     changed();
@@ -418,6 +426,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   async function undo(it, left) {
     if (!it.patch) throw new Error("nothing to undo");
     const result = await call("patch", it.patch, { left, timeout: 60000 });
+    if (!find(it.id)) return result;
     it.reverted = true;
     it.thread.push({ from: "system", text: "Change reverted from the plugin.", at: now() });
     it.updatedAt = now();
@@ -438,10 +447,16 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
   // through the Figma line, the Angelo read of its first node in its agent's own read session (so it
   // voids no other agent's sid; none for a follow-up, the agent may be applying on its last read) and
   // its "before" picture (queued). A read that fails is reported in readError, the claim stands.
-  async function claim(it, left) {
+  async function claim(it, left, { receiver, session }) {
     const wasPending = it.status === "pending";
     const followUp = Boolean(it.unread);
     setWorking(it);
+    // a claim on behalf of a receiver: handed back if that receiver goes away before any change
+    it.claimedBy = receiver ? str(receiver, 80) : undefined;
+    it.claimedAt = it.claimedBy ? it.updatedAt : undefined;
+    // the Claude Code session that took it: the hooks send that session's prompts to the panel, on this note
+    if (session) it.session = str(session, 40);
+    saveNote(it);
     const out = { agent: it.agent, read: null };
     if (!wasPending || it.scope === "file" || !it.nodes?.length) return out;
     const target = it.nodes[0].id;
@@ -452,6 +467,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       } catch (error) {
         out.readError = String(error.message || error);
       }
+      if (!find(it.id)) throw bad("not found", 404);
     }
     // The "before" picture is queued, not awaited (a large frame's export takes seconds): the
     // Figma line runs it ahead of any write the agent sends after this claim. No `left`: the
@@ -682,6 +698,12 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
           } finally {
             p.waiters--;
           }
+          // its asker died (a killed hook never expires its card): nobody is left to answer.
+          // A note's question stays, its answer goes in the thread.
+          if (p.status === "pending" && !p.waiters && request.socket.destroyed && !(p.kind === "question" && p.noteId)) {
+            p.status = "expired";
+            changed();
+          }
         }
         return ok(publicPerm(p));
       }
@@ -746,14 +768,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
       return ok(publicItem(it));
     }
     if (parts[2] === "claim" && m === "POST") {
-      const out = await claim(it, left);
-      // a claim on behalf of a receiver: handed back if that receiver goes away before any change
-      it.claimedBy = b.receiver ? str(b.receiver, 80) : undefined;
-      it.claimedAt = it.claimedBy ? it.updatedAt : undefined;
-      // the Claude Code session that took it: the hooks send that session's prompts to the panel, on this note
-      if (b.session) it.session = str(b.session, 40);
-      saveNote(it);
-      return ok(out);
+      return ok(await claim(it, left, b));
     }
     if (parts[2] === "split" && m === "POST") {
       if (it.status !== "working") throw bad("split: the note is not in Working", 409);
@@ -761,6 +776,7 @@ export function createNotes({ send, call, panelOpen, log = () => {} }) {
     }
     if (parts[2] === "progress" && m === "POST") {
       needText(b);
+      keepClaim(it);
       it.progress = [...(it.progress || []), { text: String(b.text).replace(/\s+/g, " ").trim().slice(0, 200), at: now() }].slice(-40);
       it.updatedAt = now();
       saveNote(it);

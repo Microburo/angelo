@@ -52,6 +52,11 @@ const FIELDS = [
   "layoutWrap",
   "itemSpacing",
   "counterAxisSpacing",
+  "counterAxisAlignContent",
+  "gridRowCount",
+  "gridColumnCount",
+  "gridRowGap",
+  "gridColumnGap",
   "paddingTop",
   "paddingRight",
   "paddingBottom",
@@ -87,8 +92,22 @@ const FIELDS = [
   "textStyleId",
   "gridStyleId",
   "boundVariables",
+  "explicitVariableModes",
   "componentProperties",
   "variantProperties",
+];
+
+const RANGE_FIELDS: Parameters<TextNode["getStyledTextSegments"]>[0] = [
+  "fontName",
+  "fontSize",
+  "fills",
+  "fillStyleId",
+  "textStyleId",
+  "textDecoration",
+  "textCase",
+  "letterSpacing",
+  "lineHeight",
+  "hyperlink",
 ];
 
 function valueOf(value: unknown): string {
@@ -124,10 +143,22 @@ function fieldsOf(node: SceneNode): string[] {
 export async function revOf(node: SceneNode, mains?: Mains): Promise<string> {
   const any = node as any;
   const parts: string[] = [node.type, node.name];
+  let mixed = false;
   for (const field of fieldsOf(node)) {
     const value = any[field];
     if (value === undefined) continue;
+    if (typeof value === "symbol") mixed = true;
     parts.push(`${field}:${valueOf(value)}`);
+  }
+  // "mixed" says nothing of what each range holds: a colour changed on one word must be seen too
+  if (mixed && node.type === "TEXT") parts.push(`ranges:${valueOf(node.getStyledTextSegments(RANGE_FIELDS))}`);
+  // Region paints sit in the vector network, not in the node's own fills
+  if (node.type === "VECTOR") {
+    try {
+      parts.push(`regions:${valueOf((node.vectorNetwork.regions || []).map((region) => region.fills))}`);
+    } catch {
+      // no network to read: the node's own fields stand alone
+    }
   }
   // Which component an instance points at, and the order of the children: a
   // reorder or a swap must invalidate the fingerprint too. The main component is

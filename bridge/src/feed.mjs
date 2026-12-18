@@ -66,13 +66,13 @@ export function startFeed({ client, onNote, onStatus = () => {}, receiver = `fee
   // A new note is claimed at once (the panel shows Working without waiting for Claude's first
   // turn): the bridge gives it an agent (main or a free helper), reads its first target in that
   // agent's own session and takes its before picture, in one call. The read goes to a file.
-  // null = all agents busy, the note comes back once one is free.
+  // null = all agents busy (the note comes back once one is free) or the note was deleted.
   async function claim(it) {
     let got;
     try {
       got = await call(`/notes/${it.id}/claim`, { receiver, session: claudeSession() }, 150000);
     } catch (error) {
-      if (/agents busy/.test(error.message)) return null;
+      if (/agents busy/.test(error.message) || error.status === 404) return null;
       return { agent: "main", read: null };
     }
     if (!got.read) return { agent: got.agent, read: got.readError ? `read failed: ${got.readError}` : null };

@@ -221,6 +221,15 @@ async function effectToken(effect: Effect, legend: Legend): Promise<string> {
   return effect.type.toLowerCase();
 }
 
+export async function effectsToken(effects: readonly Effect[], legend: Legend): Promise<string | null> {
+  const tokens: string[] = [];
+  for (const effect of effects) {
+    if (effect.visible === false) continue;
+    tokens.push(await effectToken(effect, legend));
+  }
+  return tokens.length ? tokens.join("+") : null;
+}
+
 /**
  * A number, or the label of the variable bound to it. Spacing and radius are the
  * fields a design system tokenizes: showing the resolved number would make a
@@ -266,20 +275,34 @@ export async function layoutTokens(
   const mode = target.layoutMode;
   if (!mode || mode === "NONE") return out;
 
-  out.push(mode === "VERTICAL" ? "col" : "row");
-  if (target.layoutWrap === "WRAP") out.push("wrap");
   const bound = target.boundVariables;
-
-  if (target.primaryAxisAlignItems === "SPACE_BETWEEN") {
-    out.push("gap:auto");
-  } else if (target.itemSpacing) {
-    const gapVar = await boundVar(bound, "itemSpacing", legend);
-    const counter =
-      target.layoutWrap === "WRAP" && target.counterAxisSpacing
-        ? `/${num(target.counterAxisSpacing)}`
-        : "";
-    out.push(`gap:${gapVar ?? num(target.itemSpacing)}${counter}`);
+  if (mode === "GRID") {
+    const rowGap = await numOrVar(bound, "gridRowGap", target.gridRowGap ?? 0, legend);
+    const columnGap = await numOrVar(bound, "gridColumnGap", target.gridColumnGap ?? 0, legend);
+    out.push(`layout:grid(${num(target.gridColumnCount)}x${num(target.gridRowCount)},${rowGap}/${columnGap})`);
+    const gridPad = await padToken(target, legend, bound);
+    if (gridPad) out.push(gridPad);
+    return out;
   }
+
+  out.push(mode === "VERTICAL" ? "col" : "row");
+  const wraps = target.layoutWrap === "WRAP";
+  if (wraps) out.push("wrap");
+
+  // Between the wrapped lines: spread over the height, a variable, or a number.
+  let lines: string | null = null;
+  if (wraps && target.counterAxisAlignContent === "SPACE_BETWEEN") lines = "auto";
+  else if (wraps) {
+    lines = await boundVar(bound, "counterAxisSpacing", legend);
+    if (!lines && target.counterAxisSpacing) lines = num(target.counterAxisSpacing);
+  }
+  let gap: string | null = null;
+  if (target.primaryAxisAlignItems === "SPACE_BETWEEN") gap = "auto";
+  else {
+    gap = await boundVar(bound, "itemSpacing", legend);
+    if (!gap && (target.itemSpacing || lines)) gap = num(target.itemSpacing);
+  }
+  if (gap) out.push(`gap:${gap}${lines ? `/${lines}` : ""}`);
 
   const pad = await padToken(target, legend, bound);
   if (pad) out.push(pad);
@@ -290,6 +313,25 @@ export async function layoutTokens(
     out.push(`align:${primary},${counterAxis}`);
   }
   return out;
+}
+
+/** The variable modes set on the layer itself: its colours read in them, not in the default ones. */
+async function modeToken(node: SceneNode, legend: Legend): Promise<string | null> {
+  const modes: Record<string, string> = anyNode(node).explicitVariableModes || {};
+  const out: string[] = [];
+  for (const collectionId of Object.keys(modes)) {
+    const mode = await legend.mode(collectionId, modes[collectionId]);
+    if (mode) out.push(mode);
+  }
+  return out.length ? `mode:${out.join(",")}` : null;
+}
+
+/** `min:240x-`: the sizes an autolayout never goes under, or over. */
+function limitTokens(node: SceneNode): string[] {
+  const target = anyNode(node);
+  const pair = (key: string, width: number | null | undefined, height: number | null | undefined): string[] =>
+    width == null && height == null ? [] : [`${key}:${width == null ? "-" : num(width)}x${height == null ? "-" : num(height)}`];
+  return [...pair("min", target.minWidth, target.minHeight), ...pair("max", target.maxWidth, target.maxHeight)];
 }
 
 /** How the node sizes itself inside its parent. */
@@ -485,20 +527,31 @@ async function textTokens(node: TextNode, legend: Legend): Promise<string[]> {
     out.push(`pspace:${num(node.paragraphSpacing)}`);
   }
   if (node.textTruncation === "ENDING") {
-    out.push(`truncate:${node.maxLines ?? 1}`);
+    out.push(`truncate:${node.maxLines ?? "auto"}`);
   }
+  if (node.hyperlink && typeof node.hyperlink !== "symbol") out.push(linkToken(node.hyperlink));
   if (node.textAutoResize !== impliedAutoResize(node)) {
     out.push(`autosize:${node.textAutoResize.toLowerCase()}`);
   }
   return out;
 }
 
+function linkToken(link: HyperlinkTarget): string {
+  return `link:${link.type === "URL" ? quote(link.value ?? "") : "node"}`;
+}
+
 async function segmentLines(node: TextNode, legend: Legend): Promise<string[]> {
-  const mixed =
-    typeof node.fontName === "symbol" ||
-    typeof node.fontSize === "symbol" ||
-    typeof node.fills === "symbol" ||
-    typeof node.textStyleId === "symbol";
+  const mixed = [
+    node.fontName,
+    node.fontSize,
+    node.fills,
+    node.textStyleId,
+    node.textCase,
+    node.textDecoration,
+    node.letterSpacing,
+    node.lineHeight,
+    node.hyperlink,
+  ].some((value) => typeof value === "symbol");
   if (!mixed) return [];
   const segments = node.getStyledTextSegments([
     "fontName",
@@ -531,6 +584,11 @@ async function segmentLines(node: TextNode, legend: Legend): Promise<string[]> {
         )}`
       );
     }
+    // The node line carries one value for all: only what differs is said here.
+    if (typeof node.lineHeight === "symbol") parts.push(`lh:${unitToken(segment.lineHeight) ?? "auto"}`);
+    if (typeof node.letterSpacing === "symbol" && segment.letterSpacing.value) {
+      parts.push(`ls:${unitToken(segment.letterSpacing)}`);
+    }
     const fill = await paintsToken(segment.fills, legend);
     if (fill) parts.push(`fill:${fill}`);
     if (segment.textCase && segment.textCase !== "ORIGINAL") {
@@ -539,15 +597,7 @@ async function segmentLines(node: TextNode, legend: Legend): Promise<string[]> {
     if (segment.textDecoration && segment.textDecoration !== "NONE") {
       parts.push(`deco:${segment.textDecoration.toLowerCase()}`);
     }
-    if (segment.hyperlink) {
-      parts.push(
-        `link:${
-          segment.hyperlink.type === "URL"
-            ? quote(segment.hyperlink.value ?? "")
-            : "node"
-        }`
-      );
-    }
+    if (segment.hyperlink) parts.push(linkToken(segment.hyperlink));
     parts.push(`text:${quote(segment.characters)}`);
     lines.push(parts.join(" "));
   }
@@ -659,6 +709,8 @@ export async function surfaceLine(
   } else {
     for (const token of await layoutTokens(node, legend)) parts.push(token);
   }
+  const mode = await modeToken(node, legend);
+  if (mode) parts.push(mode);
   return parts.join(" ");
 }
 
@@ -699,7 +751,7 @@ export async function detailLine(
     parts.push(`mask${target.maskType ? `:${target.maskType.toLowerCase()}` : ""}`);
   }
   if (target.clipsContent === true) parts.push("clip");
-  if (typeof target.opacity === "number" && target.opacity < 0.999) {
+  if (typeof target.opacity === "number" && num(target.opacity) !== "1") {
     parts.push(`op:${num(target.opacity)}`);
   }
   if (target.blendMode && target.blendMode !== "PASS_THROUGH" && target.blendMode !== "NORMAL") {
@@ -713,7 +765,10 @@ export async function detailLine(
   } else {
     for (const token of await layoutTokens(node, legend)) parts.push(token);
   }
+  const mode = await modeToken(node, legend);
+  if (mode) parts.push(mode);
   for (const token of sizingTokens(node)) parts.push(token);
+  for (const token of limitTokens(node)) parts.push(token);
   if (target.layoutGrow) parts.push(`grow:${num(target.layoutGrow)}`);
   if (target.layoutPositioning === "ABSOLUTE") parts.push("abs");
   if (target.constraints) {
@@ -730,10 +785,11 @@ export async function detailLine(
     }
   }
 
+  // A style that cannot be reached (its library is gone) leaves what it painted.
   const fillStyleId = target.fillStyleId;
-  if (typeof fillStyleId === "string" && fillStyleId) {
-    const label = await legend.style(fillStyleId);
-    if (label) parts.push(`fill:${label}`);
+  const fillStyle = typeof fillStyleId === "string" ? await legend.style(fillStyleId) : null;
+  if (fillStyle) {
+    parts.push(`fill:${fillStyle}`);
   } else if ("fills" in target) {
     const fill = await paintsToken(target.fills, legend);
     if (fill) parts.push(`fill:${fill}`);
@@ -775,17 +831,9 @@ export async function detailLine(
 
   const effectStyleId = target.effectStyleId;
   const effects = target.effects as readonly Effect[] | undefined;
-  if (typeof effectStyleId === "string" && effectStyleId) {
-    const label = await legend.style(effectStyleId);
-    if (label) parts.push(`fx:${label}`);
-  } else if (effects && effects.length) {
-    const tokens: string[] = [];
-    for (const effect of effects) {
-      if (effect.visible === false) continue;
-      tokens.push(await effectToken(effect, legend));
-    }
-    if (tokens.length) parts.push(`fx:${tokens.join("+")}`);
-  }
+  const effectStyle = typeof effectStyleId === "string" ? await legend.style(effectStyleId) : null;
+  const fx = effectStyle ?? (effects ? await effectsToken(effects, legend) : null);
+  if (fx) parts.push(`fx:${fx}`);
 
   for (const token of gridTokens(node)) parts.push(token);
 

@@ -59,7 +59,7 @@ export async function bridgeFetch(base, path, { method = "GET", body, timeout, r
 export async function bridgeCall(base, path, options) {
   const response = await bridgeFetch(base, path, options);
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok || payload.error) throw new Error(payload.error || `bridge ${response.status}`);
+  if (!response.ok || payload.error) throw Object.assign(new Error(payload.error || `bridge ${response.status}`), { status: response.status });
   return payload;
 }
 

@@ -17,15 +17,24 @@ import { Patch, RevertLog } from "./write/patch";
 import { Legend } from "./serialize/legend";
 import { slug } from "./serialize/format";
 
-async function localByLabel(label: string, kind: "styles" | "vars"): Promise<BaseStyle | Variable | null> {
-  const legend = new Legend();
-  await legend.registerLocals();
-  const bare = slug(label);
-  for (const e of legend[kind].values()) {
-    const entry = e as { label: string; style?: BaseStyle; variable?: Variable };
-    if (entry.label === label || entry.label.slice(entry.label.indexOf(".") + 1) === bare) return entry.style || entry.variable || null;
+// `read`: the legend of the agent's read. Two names can share a slug, and which one carries the bare
+// label depends on the order they were met: a label means what the read showed, never a fresh count.
+async function localByLabel(label: string, kind: "styles" | "vars", read?: Legend): Promise<BaseStyle | Variable | null> {
+  type Entry = { label: string; style?: BaseStyle; variable?: Variable };
+  const found = (e: Entry) => e.style || e.variable || null;
+  const locals = new Legend();
+  await locals.registerLocals();
+  const legends = read ? [read, locals] : [locals];
+  for (const legend of legends) {
+    for (const e of legend[kind].values()) if (e.label === label) return found(e as Entry);
   }
-  return null;
+  const entries = Array.from<Entry>((locals[kind] as ReadonlyMap<string, Entry>).values());
+  const named = entries.filter((e) => (found(e) as { name: string }).name === label);
+  if (named.length === 1) return found(named[0]);
+  const bare = slug(label);
+  const close = named.length ? named : entries.filter((e) => bare && e.label.slice(e.label.indexOf(".") + 1) === bare);
+  if (close.length > 1) throw new Error(`"${label}" names several: ${close.map((e) => e.label).join(", ")} — use one of these labels`);
+  return close.length ? found(close[0]) : null;
 }
 
 const MAX_IMAGES = 6;
@@ -74,7 +83,8 @@ const makeH = (
   cursors: Set<SceneNode>,
   auto: AutoCursor,
   log: RevertLog | null,
-  agent: string
+  agent: string,
+  read?: Legend
 ): Record<string, any> => ({
   // '#ff0000' → normalised {r,g,b}
   hex: toRgb,
@@ -188,10 +198,10 @@ const makeH = (
 
   // Local style by its Angelo label ("p.shared.gray-2-black-text", "t.font.body") or its Figma
   // name ("Shared/Gray 2 - Black text"), or null: the labels of a read, resolved the read's way
-  style: async (label: string) => (await localByLabel(label, "styles")) as BaseStyle | null,
+  style: async (label: string) => (await localByLabel(label, "styles", read)) as BaseStyle | null,
 
   // Local variable by its Angelo label ("c.surface.default") or its Figma name, or null
-  variable: async (label: string) => (await localByLabel(label, "vars")) as Variable | null,
+  variable: async (label: string) => (await localByLabel(label, "vars", read)) as Variable | null,
 
   // Binds a colour variable onto a node's fill
   bindFill: (node: any, variable: Variable) => {
@@ -317,13 +327,21 @@ const recording = (log: RevertLog | null, seen: (n: BaseNode | null) => void): P
 // A note's Undo covers what a script fetched and, below it, up to this many layers in all:
 // edits reached through `.children` are covered without an H.keep
 const KEEP_DEEP = 400;
-// Roots whose layers were not all kept: said in the reply, the agent can H.keep the rest
-const gap = (log: RevertLog): { undoGap?: string } =>
-  log.partial.length
-    ? {
-        undoGap: `layers below #${log.partial.slice(0, 3).join(", #")}${log.partial.length > 3 ? " …" : ""} past the first ${KEEP_DEEP} are not covered — H.keep(node) the ones the script changed`,
-      }
-    : {};
+const list = (ids: string[]): string => `#${ids.slice(0, 3).join(", #")}${ids.length > 3 ? " …" : ""}`;
+// What Undo will not put back, said in the reply: layers the script removed, and roots whose
+// layers were not all kept (the agent can H.keep the rest)
+const gap = (log: RevertLog): { undoGap?: string } => {
+  const said: string[] = [];
+  if (log.gone.length) {
+    said.push(`${list(log.gone)} removed by the script: Undo cannot bring ${log.gone.length > 1 ? "them" : "it"} back, the new layers stay`);
+  }
+  if (log.partial.length) {
+    said.push(
+      `layers below ${list(log.partial)} past the first ${KEEP_DEEP} are not covered — H.keep(node) the ones the script changed`
+    );
+  }
+  return said.length ? { undoGap: said.join("; ") } : {};
+};
 
 // Closing pass of the last exec; any request touching the document awaits it first
 let closing: Promise<void> = Promise.resolve();
@@ -343,10 +361,22 @@ export const settled = (): Promise<void> => {
   return afterClosing();
 };
 
+// A script that never ends would hold every later request, and the designer's selection, until the
+// plugin is reloaded. The bridge sends its own limit (call timeout + late hold); this one is the default.
+const EXEC_MAX_MS = 150000;
+
 // quiet: no agent cursor and no closing wait. Plugin timers are clamped to ~1 s, so the
 // nodechange settle of a cursor pass costs 1–6 s per exec: tools issuing many small execs
 // (the auto-correction loop) pass it.
-export async function runExec(code: string, file?: unknown, quiet = false, revert = false, agent = "main"): Promise<ExecResult> {
+export async function runExec(
+  code: string,
+  file?: unknown,
+  quiet = false,
+  revert = false,
+  agent = "main",
+  read?: Legend,
+  deadline = EXEC_MAX_MS
+): Promise<ExecResult> {
   // File guard: refuse to run in a file the caller did not expect.
   if (typeof file === "string" && file !== figma.root.name) {
     return {
@@ -390,9 +420,18 @@ export async function runExec(code: string, file?: unknown, quiet = false, rever
   };
   // the revert is taken once: a result that fails to serialize must not patch the log twice
   let back: { revert?: Patch | null; undoGap?: string } | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const fn = new Function("figma", "H", `return (async () => {\n${code}\n})()`);
-    const value = await fn(log || !quiet ? recording(log, quiet ? () => {} : auto.point) : figma, makeH(images, cursors, auto, log, agent));
+    const value = await Promise.race([
+      fn(log || !quiet ? recording(log, quiet ? () => {} : auto.point) : figma, makeH(images, cursors, auto, log, agent, read)),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`script not finished after ${Math.round(deadline / 1000)}s: the plugin stopped waiting, it may still be writing — read before retrying`)),
+          deadline
+        );
+      }),
+    ]);
     back = log ? { revert: await log.patch(), ...gap(log) } : {};
     const safe = toJSONSafe(value);
     close();
@@ -408,5 +447,7 @@ export async function runExec(code: string, file?: unknown, quiet = false, rever
       at: locate(err, code),
       ...back,
     };
+  } finally {
+    clearTimeout(timer);
   }
 }

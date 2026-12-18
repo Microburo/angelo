@@ -47,10 +47,13 @@ export class Legend {
   readonly styles = new Map<string, StyleEntry>();
   readonly components = new Map<string, CmpEntry>();
   readonly fonts = new Set<string>();
+  /** "Family Style" as printed -> the font itself: the join alone does not say where the style starts. */
+  readonly fontNames = new Map<string, FontName>();
 
   private readonly taken = new Set<string>();
   private readonly missing = new Set<string>();
   private localsLoaded = false;
+  private readonly collections = new Map<string, VariableCollection | null>();
 
   /**
    * Register every local variable and style (all-locals manifest, or a write
@@ -181,6 +184,23 @@ export class Legend {
   }
 
   font(font: FontName): void {
-    this.fonts.add(`${font.family} ${font.style}`);
+    const printed = `${font.family} ${font.style}`;
+    this.fonts.add(printed);
+    this.fontNames.set(printed, font);
+  }
+
+  /** `theme=dark`: the mode a layer sets for a collection. */
+  async mode(collectionId: string, modeId: string): Promise<string | null> {
+    let collection = this.collections.get(collectionId);
+    if (collection === undefined) {
+      try {
+        collection = await figma.variables.getVariableCollectionByIdAsync(collectionId);
+      } catch {
+        collection = null;
+      }
+      this.collections.set(collectionId, collection);
+    }
+    const mode = collection && collection.modes.filter((item) => item.modeId === modeId)[0];
+    return collection && mode ? `${slug(collection.name)}=${slug(mode.name)}` : null;
   }
 }

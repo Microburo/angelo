@@ -102,6 +102,8 @@ export interface Chunk {
   names: string[];
   nodes: number;
   parentId: string;
+  /** Every child of the parent at the read, this chunk's or not: what came or moved since shows against it. */
+  parentKids: string[];
 }
 
 export interface Session {
@@ -158,16 +160,25 @@ async function emitSurface(
   depth: number,
   out: Lines,
   session: Session,
-  state: Pass
+  state: Pass,
+  ownDetail = false
 ): Promise<void> {
   await tick(state);
-  out.push(indent(depth) + (await surfaceLine(model.view, session.legend, state.mains)));
+  // A layer with nothing under it has no chunk to open later: all of it goes out here.
+  if (ownDetail || !model.children.length) {
+    const detail = await detailLine(model.view, session.legend, state.mains);
+    out.push(indent(depth) + detail.line);
+    for (const segment of detail.extra) out.push(indent(depth + 1) + "+ " + segment);
+  } else {
+    out.push(indent(depth) + (await surfaceLine(model.view, session.legend, state.mains)));
+  }
   session.revs.set(model.view.id, await revOf(model.view, state.mains));
   session.nodes.set(model.view.id, model.node);
 
   const children = model.children;
   if (!children.length) return;
 
+  const parentKids = children.map((item) => item.view.id);
   const register = (run: Model[]): void => {
     if (!run.length) return;
     const n = session.chunks.size + 1;
@@ -177,6 +188,7 @@ async function emitSurface(
       names: run.map((item) => item.view.name),
       nodes: run.reduce((sum, item) => sum + item.nodes, 0),
       parentId: model.view.id,
+      parentKids,
     };
     session.chunks.set(n, chunk);
     out.push(indent(depth + 1) + holeLine(chunk));
@@ -217,9 +229,11 @@ export interface ReadResult {
   full: boolean;
 }
 
+/** `ownDetail`: the roots were asked for by id, so their own line is complete even when their children come as holes. */
 export async function readRoots(
   roots: readonly SceneNode[],
-  session: Session
+  session: Session,
+  ownDetail = false
 ): Promise<ReadResult> {
   const state = newPass(session.legend);
   const models: Model[] = [];
@@ -233,7 +247,7 @@ export async function readRoots(
   const full = totalCost <= session.budget;
   for (const model of models) {
     if (full) await emitDetail(model, 0, out, session, state);
-    else await emitSurface(model, 0, out, session, state);
+    else await emitSurface(model, 0, out, session, state, ownDetail);
   }
 
   return {
@@ -248,7 +262,7 @@ export async function readRoots(
 export async function expandChunk(
   chunk: Chunk,
   session: Session
-): Promise<{ text: string; nodeCount: number }> {
+): Promise<{ text: string; nodeCount: number; truncated: boolean }> {
   const out = new Lines();
   const state = newPass(session.legend);
   let nodeCount = 0;
@@ -258,9 +272,31 @@ export async function expandChunk(
       out.push(`# missing #${id} (node removed since the read)`);
       continue;
     }
+    if (node.parent && node.parent.id !== chunk.parentId) out.push(`# #${id} moved to #${node.parent.id} since the read`);
     const model = await buildModel(snapshot(node as SceneNode), 0, state);
     nodeCount += model.nodes;
     await emitDetail(model, 0, out, session, state);
   }
-  return { text: out.toString(), nodeCount };
+  for (const line of await parentChanges(chunk)) out.push(line);
+  return { text: out.toString(), nodeCount, truncated: state.truncated };
+}
+
+/** What happened around the chunk since the read: its own layers alone would hide a newcomer. */
+async function parentChanges(chunk: Chunk): Promise<string[]> {
+  const parent = await figma.getNodeByIdAsync(chunk.parentId);
+  if (!parent || !("children" in parent)) return [];
+  const now = parent.children.map((child) => child.id);
+  const then = new Set(chunk.parentKids);
+  const added = now.filter((id) => !then.has(id));
+  const lines: string[] = [];
+  if (added.length) {
+    const shown = added.slice(0, 10).map((id) => `#${id}`).join(", ");
+    lines.push(`# ${added.length} layer(s) added in #${chunk.parentId} since the read: ${shown}${added.length > 10 ? ", …" : ""} — expand them by id`);
+  }
+  const here = new Set(now);
+  const kept = now.filter((id) => then.has(id));
+  if (kept.join() !== chunk.parentKids.filter((id) => here.has(id)).join()) {
+    lines.push(`# the layers of #${chunk.parentId} were reordered since the read`);
+  }
+  return lines;
 }

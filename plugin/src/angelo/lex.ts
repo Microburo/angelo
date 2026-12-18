@@ -177,6 +177,7 @@ export function readQuoted(
     if (ch === "\\") {
       const next = text[i + 1];
       if (next === "n") out += "\n";
+      else if (next === "l") out += "\u2028";
       else if (next === "s") out += " ";
       else if (next === undefined) throw new LexError("empty escape", i);
       else out += next;

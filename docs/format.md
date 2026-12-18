@@ -53,6 +53,11 @@ TEXT#1:7 "Baseline" at:0,36 wh:120x16 font:t.caption fill:c.text.muted text:"Lea
 - A vector whose regions paint something other than the node's fill → `regionfill:<paint>`: the region is what shows, the bound fill is hidden · writing: `regionfill:inherit` only (reassigns `node.fills`, never `setVectorNetworkAsync`, which moves the old paint onto the node)
 - A `# warn` section (between manifest and tree) lists gaps between declared and rendered; each line ends with `→ <op>` that can be applied without re-reading (nodes registered in the session). Nodes are those of the read (instance interiors excluded, 5000 max): `op:0` or cumulative opacity < 10 % → `op:1` · an auto-layout child cut off by its parent's clip → `clip:off` · missing font (fallback render) · a raw hex equal to a local token → `fill:` / `stroke:` candidates (alias first, then text / border role), grouped by color · components (opaque instances): vector regions ≠ node fill — raw region → `regionfill:inherit`, bound region and raw node → `fill:<token>` · a page of 1,921 nodes: 1.1 s
 - Text is always on one line; mixed styles go on `+ seg:0-6 …` lines
+- Text escapes: `\n` paragraph, `\l` line break inside a paragraph (U+2028), `\s` no-break space · `link:"url"` on the node when the whole text is the link, on its `+ seg:` line otherwise · a `seg:` written past the end of the text is refused
+- `gap:8/12` = between items / between wrapped lines, each a number, a variable or `auto` (spread) · `truncate:auto` = cut at the box height, no line count
+- Read-only: `layout:grid(3x2,8/16)` = columns x rows, row gap / column gap (`gap` and `align` are refused on a grid) · `min:240x-` / `max:600x80` · `mode:theme=dark` = variable mode set on the layer
+- Labels: accents dropped (`Épaisseur` → `epaisseur`), letters with no a-z form by code (`大` → `u5927`), emojis dropped unless they are the whole name
+- A layer with nothing under it prints all its properties in the surface tree · `angelo_expand` says when layers were added, reordered or moved in the parent since the read, and when its reply is cut
 - Also covered: strokes (weight, alignment, dashes), locked nodes, layout grids
 
 ## Writing

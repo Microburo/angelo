@@ -12,7 +12,8 @@ export function quote(text: string): string {
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
     .replace(/\r\n|\r|\n/g, "\\n")
-    .replace(new RegExp("[\\u2028\\u2029]", "g"), "\\n")
+    .replace(new RegExp("\\u2028", "g"), "\\l")
+    .replace(new RegExp("\\u2029", "g"), "\\n")
     .replace(new RegExp("\\u00a0", "g"), "\\s");
   return '"' + escaped + '"';
 }

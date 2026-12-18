@@ -743,6 +743,10 @@
       // released: this window handed the bridge's only slot to another Figma window on the
       // designer's click; it stays off until they ask for it back (no reconnect on focus)
       let released = false;
+      // waiting: refused because another window holds the slot. Said on the next tries, so the
+      // bridge leaves that window the time to come back from a short cut instead of handing
+      // its slot to whoever knocks first
+      let waiting = false;
       function release() {
         released = true;
         if (socket && socket.readyState <= 1) socket.close(4000, "released");
@@ -760,7 +764,7 @@
         dot.className = "dot";
         let ws;
         try {
-          ws = socket = new WebSocket(url);
+          ws = socket = new WebSocket(waiting ? `${url}?waiting=1` : url);
         } catch (error) {
           retry();
           return;
@@ -792,6 +796,7 @@
           } catch (error) {
             return;
           }
+          if (frame.type === "hello") waiting = false;
           if (frame.type === "hello" || frame.type === "links") return onLinks(frame);
           if (window.Notes && Notes.frame(frame)) return;
           if (frame.type === "status") {
@@ -821,6 +826,7 @@
           // plugin (Angelo open in another Figma file; the reason names where), 1012 = the bridge
           // is restarting, 4000 = this window released its slot
           const taken = event.code === 1013;
+          if (taken) waiting = true;
           const where = taken && /^held:/.test(event.reason || "") ? event.reason.slice(5) : "";
           downWhy = taken ? (where ? `open in ${where}` : "already open in another file") : event.code === 4000 ? "released" : event.code === 1012 ? "bridge restarting…" : "no bridge";
           state.textContent = downWhy;

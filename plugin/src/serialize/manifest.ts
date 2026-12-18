@@ -4,6 +4,7 @@
 
 import { ANGELO_VERSION, hex, num, quote, slug } from "./format";
 import { Legend } from "./legend";
+import { effectsToken, paintsToken } from "./node";
 
 const MAX_VARIABLES = 600;
 const MAX_STYLES = 300;
@@ -48,11 +49,13 @@ async function variableSection(legend: Legend, full: boolean): Promise<string[]>
   // Full: every local variable. Focused (default): what the read references,
   // closed over aliases so every value line resolves to a listed label.
   if (full) await legend.registerLocals(MAX_VARIABLES, MAX_STYLES);
-  // Paint styles print their bound variable: it must be listed too.
+  // Paint and effect styles print their bound variable: it must be listed too.
   for (const entry of legend.styles.values()) {
-    if (entry.style.type !== "PAINT") continue;
-    for (const paint of (entry.style as PaintStyle).paints) {
-      const alias = (paint as any).boundVariables?.color;
+    const { style } = entry;
+    const layers: readonly unknown[] =
+      style.type === "PAINT" ? (style as PaintStyle).paints : style.type === "EFFECT" ? (style as EffectStyle).effects : [];
+    for (const layer of layers) {
+      const alias = (layer as any).boundVariables?.color;
       if (alias && typeof alias.id === "string") await legend.variable(alias.id);
     }
   }
@@ -147,26 +150,6 @@ async function variableSection(legend: Legend, full: boolean): Promise<string[]>
   return lines;
 }
 
-async function paintStyleToken(style: PaintStyle, legend: Legend): Promise<string> {
-  const tokens: string[] = [];
-  for (const paint of style.paints) {
-    if (paint.type === "SOLID") {
-      const alias = (paint as any).boundVariables?.color;
-      if (alias && typeof alias.id === "string") {
-        const label = await legend.variable(alias.id);
-        if (label) {
-          tokens.push(label);
-          continue;
-        }
-      }
-      tokens.push(hex(paint.color, paint.opacity));
-    } else {
-      tokens.push(paint.type.toLowerCase().replace("gradient_", "grad."));
-    }
-  }
-  return tokens.join("+");
-}
-
 function textStyleToken(style: TextStyle): string {
   const parts = [`${style.fontName.family} ${style.fontName.style}`, num(style.fontSize)];
   if (style.lineHeight.unit === "PIXELS") parts.push(`/${num(style.lineHeight.value)}`);
@@ -182,22 +165,6 @@ function textStyleToken(style: TextStyle): string {
   if (style.textDecoration !== "NONE") parts.push(`deco:${style.textDecoration.toLowerCase()}`);
   if (style.paragraphSpacing) parts.push(`pspace:${num(style.paragraphSpacing)}`);
   return parts.join(" ").replace(/ \//g, "/");
-}
-
-function effectStyleToken(style: EffectStyle): string {
-  return style.effects
-    .map((effect) => {
-      if (effect.type === "DROP_SHADOW" || effect.type === "INNER_SHADOW") {
-        const kind = effect.type === "DROP_SHADOW" ? "drop" : "inner";
-        return `${kind}(${num(effect.offset.x)},${num(effect.offset.y)},${num(
-          effect.radius
-        )},${hex(effect.color)})`;
-      }
-      if (effect.type === "LAYER_BLUR") return `blur(${num(effect.radius)})`;
-      if (effect.type === "BACKGROUND_BLUR") return `bgblur(${num(effect.radius)})`;
-      return effect.type.toLowerCase();
-    })
-    .join("+");
 }
 
 function gridStyleToken(style: GridStyle): string {
@@ -234,9 +201,9 @@ async function styleSection(legend: Legend, full: boolean): Promise<string[]> {
   for (const entry of entries) {
     const style = entry.style;
     let token = "";
-    if (style.type === "PAINT") token = await paintStyleToken(style as PaintStyle, legend);
+    if (style.type === "PAINT") token = (await paintsToken((style as PaintStyle).paints, legend)) ?? "none";
     else if (style.type === "TEXT") token = textStyleToken(style as TextStyle);
-    else if (style.type === "EFFECT") token = effectStyleToken(style as EffectStyle);
+    else if (style.type === "EFFECT") token = (await effectsToken((style as EffectStyle).effects, legend)) ?? "none";
     else if (style.type === "GRID") token = gridStyleToken(style as GridStyle);
     lines.push(`${entry.label} = ${token}${entry.remote ? " lib" : ""}`);
   }

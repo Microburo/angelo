@@ -31,11 +31,37 @@ export function hex(color: RGB | RGBA, opacity?: number): string {
   return "#" + out.toUpperCase();
 }
 
-/** "Surface / Default bg" -> "surface.default-bg" */
+const codeOf = (char: string): string => `u${char.codePointAt(0)!.toString(16)}`;
+
+/** A letter outside a-z: cased (Cyrillic, ß, ø), or from a script without case (CJK, Arabic, Thai…). */
+function isLetter(char: string): boolean {
+  const code = char.codePointAt(0)!;
+  if (code < 0x80) return false;
+  if (char.toLowerCase() !== char.toUpperCase()) return true;
+  return (
+    (code >= 0x0370 && code <= 0x1fff) ||
+    (code >= 0x2e80 && code <= 0xd7ff) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe70 && code <= 0xfeff) ||
+    code >= 0x20000
+  );
+}
+
+/**
+ * "Surface / Default bg" -> "surface.default-bg", "Épaisseur" -> "epaisseur".
+ * Letters with no a-z form go out by code (大 -> u5927), so two names never
+ * collapse into the same label; a symbol or an emoji is dropped unless it is
+ * the whole name.
+ */
 export function slug(name: string): string {
-  return name
+  const plain = name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").normalize("NFC").toLowerCase();
+  const out = clean(Array.from(plain, (char) => (isLetter(char) ? codeOf(char) : char)).join(""));
+  return out || Array.from(name.trim(), codeOf).join("");
+}
+
+function clean(text: string): string {
+  return text
     .trim()
-    .toLowerCase()
     .replace(/\s*\/\s*/g, ".")
     .replace(/[^a-z0-9.\-_]+/g, "-")
     .replace(/-{2,}/g, "-")
@@ -48,7 +74,8 @@ export function quote(text: string): string {
     .replace(/\\/g, "\\\\")
     .replace(/"/g, '\\"')
     .replace(/\r\n|\r|\n/g, "\\n")
-    .replace(/[\u2028\u2029]/g, "\\n")
+    .replace(/\u2028/g, "\\l")
+    .replace(/\u2029/g, "\\n")
     .replace(/\u00a0/g, "\\s");
   return '"' + escaped + '"';
 }

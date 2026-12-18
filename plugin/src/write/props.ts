@@ -47,12 +47,15 @@ const CASE: Record<string, string> = {
   upper: "UPPER",
   lower: "LOWER",
   title: "TITLE",
+  small_caps: "SMALL_CAPS",
+  small_caps_forced: "SMALL_CAPS_FORCED",
   original: "ORIGINAL",
 };
 
 const DECO: Record<string, string> = {
   underline: "UNDERLINE",
   strike: "STRIKETHROUGH",
+  strikethrough: "STRIKETHROUGH",
   none: "NONE",
 };
 
@@ -98,6 +101,11 @@ function autolayout(node: any, key: string): void {
       `${key}: #${node.id} has no autolayout — set row:on or col:on first in the same batch`
     );
   }
+}
+
+/** A grid has its own spacing, per row and per column: these keys would report success and move nothing. */
+function notGrid(node: any, mode: string, key: string): void {
+  if (mode === "GRID") throw new Error(`${key}: #${node.id} is a grid layout, which ${key} does not drive — use local_figma_use (gridRowGap, gridColumnGap, gridChildHorizontalAlign)`);
 }
 
 function flag(value: string, key: string): boolean {
@@ -217,12 +225,34 @@ async function eachRun(node: any, ctx: WriteCtx, fn: (start: number, end: number
   await loadTextFonts(node);
   const m = ctx.seg ? /^(\d+)-(\d+)$/.exec(ctx.seg) : null;
   const from = m ? Number(m[1]) : 0;
-  const to = Math.min(m ? Number(m[2]) : Infinity, node.characters.length);
+  const length = node.characters.length;
+  const to = m ? Number(m[2]) : length;
+  if (to > length) throw new Error(`seg: ${ctx.seg} goes past the end of the text (${length} characters)`);
   for (const run of node.getStyledTextSegments(["fontName", "fontSize"])) {
     const start = Math.max(from, run.start);
     const end = Math.min(to, run.end);
     if (start < end) await fn(start, end, run);
   }
+}
+
+/**
+ * "TWK Everett Semi Bold": where the family ends is not written. The read knows the
+ * fonts it printed; any other is tried split by split, the shortest style first.
+ */
+async function fontNamed(printed: string, ctx: WriteCtx): Promise<FontName> {
+  const words = printed.split(" ");
+  const known = ctx.legend.fontNames.get(printed);
+  const tries: FontName[] = known ? [known] : [];
+  for (let i = words.length - 1; i > 0; i--) tries.push({ family: words.slice(0, i).join(" "), style: words.slice(i).join(" ") });
+  for (const font of tries) {
+    try {
+      await loadFont(font);
+      return font;
+    } catch {
+      // not this split
+    }
+  }
+  throw new Error(`font: "${printed}" is not available — use a font already in the read`);
 }
 
 async function setFont(node: any, value: string, ctx: WriteCtx): Promise<void> {
@@ -238,11 +268,8 @@ async function setFont(node: any, value: string, ctx: WriteCtx): Promise<void> {
   if (!parts.length || !isFinite(size)) {
     throw new Error("font: \"Family Style Size\" or a text style expected");
   }
-  const family = parts.slice(0, -2).join(" ");
-  const weight = parts[parts.length - 2];
-  if (!family || !weight) throw new Error("font: family and style expected before the size");
-  const fontName: FontName = { family, style: weight };
-  await loadFont(fontName);
+  if (parts.length < 3) throw new Error("font: family and style expected before the size");
+  const fontName = await fontNamed(parts.slice(0, -1).join(" "), ctx);
   if (ctx.seg) {
     await eachRun(node, ctx, (a, b) => {
       node.setRangeFontName(a, b, fontName);
@@ -285,7 +312,7 @@ function unquote(value: string, key: string): string {
     }
     const next = body[i + 1];
     if (next === undefined) throw new Error(`${key}: empty escape`);
-    out += next === "n" ? "\n" : next === "s" ? "\u00a0" : next;
+    out += next === "n" ? "\n" : next === "s" ? "\u00a0" : next === "l" ? "\u2028" : next;
     i++;
   }
   return out;
@@ -606,13 +633,17 @@ export const WRITABLE: Record<string, Applier> = {
   },
   gap: (node, value, ctx) => {
     autolayout(node, "gap");
-    if (value === "auto") {
-      node.primaryAxisAlignItems = "SPACE_BETWEEN";
+    notGrid(node, node.layoutMode, "gap");
+    const [main, counter] = value.split("/");
+    if (main === "auto") node.primaryAxisAlignItems = "SPACE_BETWEEN";
+    else setNumber(node, "itemSpacing", main, "gap", ctx);
+    if (counter === undefined) return;
+    if (counter === "auto") {
+      node.counterAxisAlignContent = "SPACE_BETWEEN";
       return;
     }
-    const [main, counter] = value.split("/");
-    setNumber(node, "itemSpacing", main, "gap", ctx);
-    if (counter !== undefined) setNumber(node, "counterAxisSpacing", counter, "gap", ctx);
+    if (node.counterAxisAlignContent === "SPACE_BETWEEN") node.counterAxisAlignContent = "AUTO";
+    setNumber(node, "counterAxisSpacing", counter, "gap", ctx);
   },
   pad: (node, value, ctx) => {
     autolayout(node, "pad");
@@ -627,6 +658,7 @@ export const WRITABLE: Record<string, Applier> = {
   },
   align: (node, value) => {
     autolayout(node, "align");
+    notGrid(node, node.layoutMode, "align");
     const [primary, counter] = value.split(",");
     node.primaryAxisAlignItems = pick(ALIGN, primary, "align");
     node.counterAxisAlignItems = pick(ALIGN, counter, "align");
@@ -757,6 +789,11 @@ export const WRITABLE: Record<string, Applier> = {
   truncate: (node, value) => {
     must(node, "maxLines", "truncate");
     // maxLines is ignored (reads back null) while truncation is off
+    if (value === "auto") {
+      node.textTruncation = "ENDING";
+      node.maxLines = null;
+      return;
+    }
     const lines = Number(value);
     node.textTruncation = lines > 0 ? "ENDING" : "DISABLED";
     if (lines > 0) node.maxLines = lines;
@@ -857,10 +894,11 @@ export async function preflight(
           break;
         case "gap": {
           laidOut(key);
-          if (value === "auto") break;
+          notGrid(node, modeOf(node), key);
           const [main, counter] = value.split("/");
-          numberOrVar("itemSpacing", main, key);
-          if (counter !== undefined) numberOrVar("counterAxisSpacing", counter, key);
+          if (main !== "auto") numberOrVar("itemSpacing", main, key);
+          if (counter === "auto") must(node, "counterAxisAlignContent", key);
+          else if (counter !== undefined) numberOrVar("counterAxisSpacing", counter, key);
           break;
         }
         case "pad":
@@ -869,6 +907,7 @@ export async function preflight(
           break;
         case "align": {
           laidOut(key);
+          notGrid(node, modeOf(node), key);
           const [primary, counter] = value.split(",");
           pick(ALIGN, primary, key);
           pick(ALIGN, counter, key);
@@ -949,12 +988,7 @@ export async function preflight(
           if (parts.length < 3 || !isFinite(size)) {
             throw new Error(`font: "${value}" is neither "Family Style Size" nor a text style of the read (t.*) — angelo_read with manifest:"full" lists them`);
           }
-          const fontName: FontName = { family: parts.slice(0, -2).join(" "), style: parts[parts.length - 2] };
-          try {
-            await loadFont(fontName);
-          } catch {
-            throw new Error(`font: "${fontName.family} ${fontName.style}" is not available — use a font already in the read`);
-          }
+          await fontNamed(parts.slice(0, -1).join(" "), ctx);
           break;
         }
         case "text":
@@ -966,6 +1000,7 @@ export async function preflight(
           break;
         case "seg":
           textOnly("characters", key);
+          if (Number(value.split("-")[0]) >= Number(value.split("-")[1])) throw new Error(`seg: ${value} covers nothing, the start comes before the end`);
           break;
         case "fs":
           textOnly("fontSize", key);

@@ -395,7 +395,7 @@ server.registerTool(
       if (wait != null) {
         const ms = Math.max(1, Math.min(Number(wait) || 45, 280)) * 1000;
         const items = await api("/notes/wait", { method: "POST", body: { timeout: ms, seen: Object.fromEntries(seen), ...(CHANNEL ? { receiver: RECEIVER } : {}) }, timeout: ms + 10000 });
-        for (const it of items) seen.set(it.id, it.updatedAt);
+        for (const it of items) seen.set(it.id, it.userAt || it.updatedAt);
         return text(items.length ? `${header(items.length)}\n${numbered(items)}` : "nothing yet: call note_get again");
       }
       const items = await api(`/notes?status=${encodeURIComponent(typeof status === "string" && status ? status : "pending,working,question")}`);

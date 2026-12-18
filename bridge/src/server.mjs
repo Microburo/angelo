@@ -174,22 +174,32 @@ const links = () => ({
 // call keeps its place (`finished`) until the plugin answers, so the next call does not start
 // its own clock behind it. Bounded: an answer lost for good frees the line after LATE_HOLD.
 const LATE_HOLD = Number(process.env.ANGELO_LATE_HOLD) || 120000;
+// The call that outlived even that: Figma runs one call at a time, so whatever follows would wait
+// behind it, then run long after its caller was told it failed. Refused until the plugin answers
+// or connects again.
+let unanswered = null;
 function callPlugin(method, params, timeout) {
   if (!plugin || plugin.readyState !== OPEN) {
     return Promise.reject(new Error("plugin disconnected"));
+  }
+  if (unanswered && !FREE_METHODS.has(method)) {
+    const since = Math.round((Date.now() - unanswered.at) / 1000);
+    return Promise.reject(new NotRun(`Figma has not answered a call (${unanswered.method}) for ${since}s — nothing ran: close and reopen the Angelo plugin in Figma, then retry`));
   }
   const id = `${BOOT}-${nextId++}`;
   const frame = JSON.stringify({ type: "request", id, method, params: params ?? {} });
   let finish;
   const finished = new Promise((r) => (finish = r));
   const call = new Promise((resolve, reject) => {
-    const entry = { resolve, reject, finish, method, late: false, timer: null };
+    const entry = { resolve, reject, finish, method, ws: plugin, late: false, timer: null };
+    const sentAt = Date.now();
     entry.timer = setTimeout(() => {
       entry.late = true;
       reject(new Error(`no answer from Figma after ${Math.round(timeout / 1000)}s on ${method} — it may still be running there: read before retrying`));
       entry.timer = setTimeout(() => {
         pending.delete(id);
-        log(`${method}: no late answer after ${Math.round(LATE_HOLD / 1000)}s, the line moves on`);
+        log(`${method}: no late answer after ${Math.round(LATE_HOLD / 1000)}s, calls refused until the plugin answers or reconnects`);
+        unanswered = { id, method, at: sentAt };
         finish();
       }, LATE_HOLD);
     }, timeout);
@@ -335,7 +345,13 @@ const notes = createNotes({
 
 function settle(response) {
   const entry = pending.get(response.id);
-  if (!entry) return;
+  if (!entry) {
+    if (response.id === unanswered?.id) {
+      log(`${unanswered.method}: answered at last, the line moves on`);
+      unanswered = null;
+    }
+    return;
+  }
   pending.delete(response.id);
   clearTimeout(entry.timer);
   if (entry.late) log(`${entry.method}: late answer from Figma (${response.ok ? "ok" : "error"}), the line moves on`);
@@ -344,8 +360,10 @@ function settle(response) {
   entry.finish();
 }
 
-function dropPending(reason) {
+// `except`: the socket whose calls stay (a panel just connected already holds those it was sent)
+function dropPending(reason, except = null) {
   for (const [id, entry] of pending) {
+    if (except && entry.ws === except) continue;
     pending.delete(id);
     clearTimeout(entry.timer);
     if (!entry.late) entry.reject(new Error(reason));
@@ -429,11 +447,11 @@ const handle = async (request, response) => {
     }
     const body = Buffer.concat(parts).toString("utf8");
     try {
-      return JSON.parse(body || "{}");
-    } catch {
-      json(400, { error: "invalid JSON" });
-      return null;
-    }
+      const value = JSON.parse(body || "{}");
+      if (value && typeof value === "object") return value;
+    } catch {}
+    json(400, { error: "invalid JSON" });
+    return null;
   };
 
   // hello: who is there and with which code. A local client sends no Origin and names its role;
@@ -579,6 +597,8 @@ async function rpcOutcome(method, rawParams, left) {
       const { note, ...rest } = params;
       params = noteId ? { ...rest, revert: true } : rest;
     }
+    // a script that never ends: the plugin gives up just before this side stops holding the turn
+    if (method === "exec" && params && typeof params === "object") params = { ...params, deadline: Math.round(EXEC_TIMEOUT + LATE_HOLD * 0.9) };
     const timeout =
       method === "read" || method === "expand"
         ? READ_TIMEOUT
@@ -1120,10 +1140,19 @@ const RECONNECT_GRACE = 8000;
 let dropTimer = null;
 let pluginInstance = null;
 
+// A panel refused because another window holds the slot knocks every 3 s with `?waiting=1`. It
+// gets in when the holder releases the slot, or leaves it longer than its own reconnection takes:
+// a socket blip or a bridge restart never hands Angelo to the other window.
+let freeSince = Date.now();
+let turnedAway = 0;
+
 server.on("upgrade", (request, socket, head) => {
   let pathname;
+  let waiting = false;
   try {
-    pathname = new URL(request.url ?? "/", `http://${HOST}:${PORT}`).pathname;
+    const url = new URL(request.url ?? "/", `http://${HOST}:${PORT}`);
+    pathname = url.pathname;
+    waiting = url.searchParams.get("waiting") === "1";
   } catch {}
   if (pathname !== "/plugin") {
     socket.destroy();
@@ -1149,16 +1178,17 @@ server.on("upgrade", (request, socket, head) => {
     // intercept the calls and answer with fabricated Figma results.
     // The refused window is told where Angelo is open; the holder is told someone waits, and
     // only a click in the holder hands the slot over (it closes its own socket).
-    if (plugin && plugin.readyState === OPEN) {
-      log("connection refused (plugin already connected)");
+    const held = pluginOpen();
+    if (held || (waiting && Date.now() - freeSince < RECONNECT_GRACE)) {
+      if (held && !turnedAway++) log("connection refused (plugin already connected), repeats not logged");
       ws.close(1013, heldReason());
-      try {
-        plugin.send(JSON.stringify({ type: "waiting" }));
-      } catch {}
+      if (held) sendPlugin({ type: "waiting" });
       return;
     }
 
     plugin = ws;
+    turnedAway = 0;
+    unanswered = null;
     pluginSince = new Date().toISOString();
     pluginVersion = null;
     log("plugin connected");
@@ -1202,7 +1232,7 @@ server.on("upgrade", (request, socket, head) => {
         clearTimeout(dropTimer);
         dropTimer = null;
         if (pending.size && (!instance || instance !== pluginInstance)) {
-          dropPending("plugin reloaded during the call — it may have run in Figma: read before retrying");
+          dropPending("plugin reloaded during the call — it may have run in Figma: read before retrying", ws);
         }
         pluginInstance = instance;
         pushLinks();
@@ -1222,12 +1252,13 @@ server.on("upgrade", (request, socket, head) => {
       }
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code) => {
       clearInterval(beat);
       if (plugin === ws) {
         plugin = null;
         pluginSince = null;
         droppedAt = Date.now();
+        freeSince = code === 4000 ? 0 : droppedAt;
         log("plugin disconnected");
         // a panel that comes back at once (socket blip, bridge-side reset) answers what it holds
         clearTimeout(dropTimer);
