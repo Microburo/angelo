@@ -286,6 +286,13 @@ check(
 );
 const badType = await callExec({ code: "x", file: 3 });
 check("4g. non-string `file` → isError", badType.isError === true);
+const long = (await callExec({ code: `return "${"x".repeat(30_000)}"` })).content[0].text;
+const kept = /in full: (\S+)/.exec(long)?.[1];
+check(
+  "4h. an oversized reply is a short start plus the path of the whole",
+  long.length < 6000 && existsSync(kept || "") && JSON.parse(readFileSync(kept, "utf8")).ok.length > 30_000,
+  `${long.length} chars`
+);
 
 // ── 5. the plugin slot cannot be stolen
 const hijack = await new Promise((res) => {
@@ -759,7 +766,7 @@ if (reconnected) {
   const watched = await post("/notes", { note: "watch me", nodes: card, fileKey: "k1" });
   const watcher = spawn(process.execPath, [join(here, "bridge/src/watch.mjs")], { env, stdio: ["ignore", "pipe", "ignore"] });
   const wlines = [];
-  watcher.stdout.on("data", (c) => String(c).split("\n").filter(Boolean).forEach((l) => wlines.push(JSON.parse(l))));
+  watcher.stdout.on("data", (c) => String(c).split("\n").filter((l) => l.startsWith("{")).forEach((l) => wlines.push(JSON.parse(l))));
   for (let i = 0; i < 50 && !wlines.some((l) => l.note?.startsWith(`#${watched.id} `)); i++) await wait(100);
   watcher.kill();
   const line = wlines.find((l) => l.note?.startsWith(`#${watched.id} `));
@@ -1295,7 +1302,7 @@ if (reconnected) {
 
   const wproc = spawn(process.execPath, [join(here, "bridge/src/watch.mjs")], { env: renv, stdio: ["ignore", "pipe", "ignore"] });
   const wout = [];
-  wproc.stdout.on("data", (c) => String(c).split("\n").filter(Boolean).forEach((l) => wout.push(JSON.parse(l))));
+  wproc.stdout.on("data", (c) => String(c).split("\n").filter((l) => l.startsWith("{")).forEach((l) => wout.push(JSON.parse(l))));
   const wexit = new Promise((res) => wproc.on("exit", () => res(true)));
   await wait(1000);
   rpost("/notes/wait", { timeout: 1500, seen: {}, receiver: "newer" });

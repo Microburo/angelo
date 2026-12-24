@@ -5,7 +5,8 @@
 // the payload rather than as a rejection, because the caller wants to show the
 // failing line next to the changes that survived it.
 
-import { adapt, readBrand } from "./adapt";
+import { adapt, readBrand, textOfStyle, textStyles } from "./adapt";
+import { capsOf, nearestText, type TextToken } from "./adapt-rules.mjs";
 import { AutoCursor, autoCursor } from "./autocursor";
 import { makeCursor, pause, release, releaseIdle } from "./cursor";
 import { loadFont } from "./fonts";
@@ -36,6 +37,22 @@ async function localByLabel(label: string, kind: "styles" | "vars", read?: Legen
   if (close.length > 1) throw new Error(`"${label}" names several: ${close.map((e) => e.label).join(", ")} — use one of these labels`);
   return close.length ? found(close[0]) : null;
 }
+
+// The file's text style for a new text: the one named; else the nearest to what the script asks. With a font named,
+// only a style in that font at a neighbouring size; without one, the closest of the file's scale.
+const styleForText = async (chars: string, o: any, locals: TextToken[], read?: Legend): Promise<TextStyle | null> => {
+  if (o.textStyle === null || o.textStyle === false) return null;
+  if (typeof o.textStyle === "string") {
+    const named = await localByLabel(o.textStyle, "styles", read);
+    if (!named || (named as BaseStyle).type !== "TEXT") throw new Error(`H.text: no text style "${o.textStyle}" in this file (${locals.map((t) => t.name).join(", ") || "it has none"})`);
+    return named as TextStyle;
+  }
+  if (o.textStyle) return o.textStyle as TextStyle;
+  const font = o.font || { family: "Inter", style: o.style || "Regular" };
+  const m = nearestText({ family: font.family, style: font.style, size: o.size || DEFAULT_SIZE, caps: capsOf(chars) }, locals, { near: !!o.font });
+  return m && !m.far ? ((await figma.getStyleByIdAsync(m.token.id!)) as TextStyle | null) : null;
+};
+const DEFAULT_SIZE = 12; // Figma's own for a new text
 
 const MAX_IMAGES = 6;
 const SHOT_MAX_DIM = 1024; // px, longest side by default
@@ -77,6 +94,16 @@ const toRgb = (h: string): RGB => {
   return { r: ((n >> 16) & 255) / 255, g: ((n >> 8) & 255) / 255, b: (n & 255) / 255 };
 };
 
+// H.hex and H.solid take what a script has in hand: hex text, or a colour read from a node
+const toHex = (c: RGB): string =>
+  `#${[c.r, c.g, c.b].map((v) => Math.round(v * 255).toString(16).padStart(2, "0")).join("")}`.toUpperCase();
+
+// A lookup that found nothing is the usual cause: said as such, not as a property of null
+const given = <T>(node: T, helper: string): T => {
+  if (!node) throw new Error(`${helper}: no layer given (${node}) — the lookup before it found nothing`);
+  return node;
+};
+
 // One H per exec: H.shot collects the images of that exec only.
 const makeH = (
   images: ExecImage[],
@@ -84,15 +111,17 @@ const makeH = (
   auto: AutoCursor,
   log: RevertLog | null,
   agent: string,
-  read?: Legend
+  read?: Legend,
+  // the file's text styles, read once per exec (a style the script creates is taken by `textStyle`)
+  locals: { texts?: TextToken[] } = {}
 ): Record<string, any> => ({
-  // '#ff0000' → normalised {r,g,b}
-  hex: toRgb,
+  // '#ff0000' → normalised {r,g,b}, and back: a node's {r,g,b} → '#FF0000'
+  hex: (c: string | RGB) => (typeof c === "string" ? toRgb(c) : toHex(c)),
 
   // '#ff0000' → SOLID paint
-  solid: (h: string, opacity?: number) => ({
+  solid: (h: string | RGB, opacity?: number) => ({
     type: "SOLID",
-    color: toRgb(h),
+    color: typeof h === "string" ? toRgb(h) : { r: h.r, g: h.g, b: h.b },
     opacity: opacity === undefined ? 1 : opacity,
   }),
 
@@ -123,13 +152,13 @@ const makeH = (
   },
 
   // First node named `name` under root
-  find: (root: any, name: string) => root.findOne((n: any) => n.name === name),
+  find: (root: any, name: string) => given(root, "H.find").findOne((n: any) => n.name === name),
 
   // Every node matching a predicate, or a name when given a string
   findAll: (root: any, predOrName: any) => {
     const pred =
       typeof predOrName === "function" ? predOrName : (n: any) => n.name === predOrName;
-    return root.findAll(pred);
+    return given(root, "H.findAll").findAll(pred);
   },
 
   // Auto-layout frame by default (VERTICAL, sizing AUTO/AUTO)
@@ -153,16 +182,21 @@ const makeH = (
     return f;
   },
 
-  // Text node — loads the font before writing, which is mandatory
+  // Text node, on the file's text styles first: `textStyle` (label, name or style) names one, else the nearest one
+  // is taken; the raw font and size only when none fits, or with `textStyle: null`
   text: async (chars: string, opts?: any) => {
-    const o = opts || {};
-    const font = o.font || { family: "Inter", style: o.style || "Regular" };
+    const o = { ...opts };
+    if (typeof o.font === "string") o.font = { family: o.font, style: o.style || "Regular" };
+    locals.texts = locals.texts || (await figma.getLocalTextStylesAsync()).map(textOfStyle);
+    const style = await styleForText(chars, o, locals.texts, read);
+    const font = style ? style.fontName : o.font || { family: "Inter", style: o.style || "Regular" };
     await loadFont(font);
     const t = figma.createText();
     log?.created(t);
     t.fontName = font;
     t.characters = chars;
-    if (o.size) t.fontSize = o.size;
+    if (style) await t.setTextStyleIdAsync(style.id);
+    else if (o.size) t.fontSize = o.size;
     if (o.fills) t.fills = o.fills;
     if (o.name) t.name = o.name;
     if (o.parent) o.parent.appendChild(t);
@@ -171,6 +205,7 @@ const makeH = (
 
   // Loads every font used by the texts under root (or root itself) → "Family Style" list
   loadFonts: async (root: any) => {
+    given(root, "H.loadFonts");
     const texts: any[] =
       root.type === "TEXT" ? [root] : root.findAllWithCriteria({ types: ["TEXT"] });
     const seen = new Map<string, FontName>();
@@ -227,8 +262,10 @@ const makeH = (
 
   // The file's rules, and a frame made elsewhere taking them on, in place:
   // await H.brand() → { colors, texts, grids, source } · await H.adapt(node, { dry: true }) reports · H.adapt(node, { grid: false }) applies
+  // await H.textStyles(node, { dry }) : only its texts, on the file's text styles (same family, neighbouring size)
   brand: readBrand,
   adapt,
+  textStyles,
 
   // Lets Figma repaint mid-script (live progress)
   pause,
@@ -246,6 +283,7 @@ const makeH = (
   // PNG of the node, returned as an image in the MCP response.
   // Default scale keeps the longest side under SHOT_MAX_DIM.
   shot: async (node: any, scale?: number) => {
+    given(node, "H.shot");
     if (images.length >= MAX_IMAGES) {
       throw new Error(`H.shot: ${MAX_IMAGES} images max per exec`);
     }

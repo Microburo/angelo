@@ -106,6 +106,19 @@ function selectionSummary(): Record<string, unknown> {
 async function resolveRoots(
   target: unknown
 ): Promise<{ roots: SceneNode[]; label: string }> {
+  // several ids: "1:2, 1:3" or a list (an instance sublayer's own id holds ";", never a comma)
+  const ids = Array.isArray(target) ? target.map(String) : typeof target === "string" ? target.split(/[\s,]+/) : [];
+  const wanted = Array.from(new Set(ids.filter(Boolean)));
+  if (wanted.length > 1) {
+    const roots: SceneNode[] = [];
+    for (const id of wanted) {
+      const node = await nodeOf(id);
+      if (node.type === "PAGE") throw new Error(`#${id} is a page: read it alone`);
+      roots.push(node as SceneNode);
+    }
+    return { roots, label: `${roots.length} nodes` };
+  }
+  if (wanted.length === 1) target = wanted[0];
   if (typeof target === "string" && target !== "selection" && target !== "page") {
     const node = await nodeOf(target);
     if (node.type === "PAGE") {

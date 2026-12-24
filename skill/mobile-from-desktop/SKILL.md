@@ -94,3 +94,10 @@ Section order unchanged, except purely decorative filler before the primary CTA,
 - Never restyle: colours, fonts, radius, shadows identical; tokens stay bound (a raw number on a bound field unbinds it).
 - Library components and their mobile variants first; detach or rebuild only when nothing fits, and report each case.
 - Never delete anything outside the mobile frame being built; leftovers from a failed exec inside it → undo (Cmd+Z) or remove only what this run created.
+
+## Repeated block with no mobile variant (verified 18/12/2026)
+
+- Desktop block = instances of one horizontal component (image | text) → instance sublayers cannot go vertical, so do not detach: clone the **component** next to the original as `<name> mobile` (props, booleans and text styles survive), set it VERTICAL, width = frame, side padding = grid margin, image FILL at its desktop ratio, text FILL, then create instances from it
+- Instance props: copy `componentProperties` of each desktop instance (`setProperties`, values only) and the image `fills` of its `Photo` (same hashes, `createImageAsync` is blocked)
+- Verify per instance: every text and boolean equals the desktop one · no node out of the frame x-range
+- `createInstance` / `clone` are not behind the note's Undo: say so in the reply

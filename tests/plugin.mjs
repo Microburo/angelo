@@ -137,6 +137,20 @@ async function undoRemoved() {
   void figma;
 }
 
+// what scripts really pass to H, seen in 14 days of failed execs
+async function helpers() {
+  world();
+  const run = (code) => lib.runExec(code, undefined, true);
+  let out = await run(`return [H.hex({ r: 1, g: 0.5, b: 0, a: 1 }), H.hex(H.hex("#1A2B3C")), H.solid({ r: 1, g: 0, b: 0 }).color.r]`);
+  check("H.hex: a Figma colour gives its hex text back, H.solid takes one too", j(out.value) === j(["#FF8000", "#1A2B3C", 1]), out.error || j(out.value));
+  out = await run(`await figma.loadFontAsync({ family: "Inter", style: "Regular" }); const t = await H.text("Hi", { font: "Inter", style: "Bold", textStyle: null }); return t.fontName`);
+  check("H.text: `font` as a family name goes with `style`", j(out.value) === j({ family: "Inter", style: "Bold" }), out.error || j(out.value));
+  for (const call of ["await H.shot(null)", `H.find(null, "A")`, `H.findAll(undefined, "A")`, "await H.loadFonts(null)"]) {
+    out = await run(`return ${call}`);
+    check(`${call.replace("await ", "")}: says the layer is missing`, /^H\.\w+: no layer given/.test(out.error || ""), out.error);
+  }
+}
+
 async function stuck() {
   const { make } = world();
   const rect = make.rect("Box");
@@ -165,6 +179,11 @@ async function handlers() {
   const after = await call("2", "read", { target: box.id, quiet: true });
   check("stuck script: a read sent after it is answered", !!after && after.ok, j(after));
   check("stuck script: its own call gets an error", /still/.test(((await hung)?.result || {}).error || ""));
+  const other = env.make.rect("Other");
+  const two = await call("3", "read", { target: `${box.id}, ${other.id}`, quiet: true });
+  check("read: several ids in one call", !!two?.ok && two.result.angelo.includes(`#${box.id}`) && two.result.angelo.includes(`#${other.id}`) && two.result.nodes === 2, j(two));
+  const listed = await call("4", "read", { target: [box.id, other.id, box.id], quiet: true });
+  check("read: a list of ids, each read once", !!listed?.ok && listed.result.nodes === 2, j(listed));
 }
 
 async function labels() {
@@ -372,7 +391,7 @@ async function styles() {
 }
 
 // fingerprints first: the fields of a type are looked up once, on the first node of it met, and the older groups use barer fakes
-for (const group of [fingerprints, undoText, undoRemoved, stuck, handlers, labels, surface, layout, texts, names, styles]) {
+for (const group of [fingerprints, undoText, undoRemoved, stuck, helpers, handlers, labels, surface, layout, texts, names, styles]) {
   try {
     await group();
   } catch (e) {

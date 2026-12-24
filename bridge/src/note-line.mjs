@@ -25,6 +25,30 @@ export function channelContent(event) {
   ].filter(Boolean).join("\n");
 }
 
+// Claude Code's Monitor cuts each stdout line at 500 characters and a burst of lines at about 3000,
+// and strips indentation: the tree's nesting is printed as one "·" per level.
+const LINE_MAX = 480;
+const EVENT_MAX = 2700;
+const fold = (line) => line.match(new RegExp(`.{1,${LINE_MAX}}`, "gu")) || [];
+
+const dotted = (line) => line.replace(/^(?: {2})+/, (pad) => "·".repeat(pad.length / 2));
+
+// A notes-feed event as the lines the watcher prints: the note, `fast` and `read` as JSON first (one
+// line, two when long), then the tree as it is. A tree that would be cut is left to the `read` file,
+// and `fast` with it: it promises a complete event.
+export function watchLines({ note, read, tree, fast }) {
+  const build = (extra, body) => {
+    const one = JSON.stringify({ note, ...extra });
+    if (one.length <= LINE_MAX) return [one, ...body];
+    let short = note;
+    while (JSON.stringify({ note: short }).length > LINE_MAX) short = `${short.slice(0, -21)}…`;
+    return [JSON.stringify({ note: short }), JSON.stringify(extra), ...body];
+  };
+  const where = read ? { read } : {};
+  const whole = build({ ...(fast ? { fast } : {}), ...where }, tree ? ["tree (· = one level):", ...tree.split("\n").map(dotted).flatMap(fold)] : []);
+  return whole.join("\n").length <= EVENT_MAX ? whole : build(where, []);
+}
+
 // One line per note, shared by note_get (MCP) and the notes watcher.
 export function noteLine(it) {
   const last = it.thread.at(-1);

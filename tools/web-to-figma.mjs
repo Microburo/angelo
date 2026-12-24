@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { caseName, makeRpc, stagePage, sheetFaces, swapSections, pluginFile } from "./web-lib.mjs";
+import { bindTextStyles, caseName, makeRpc, stagePage, sheetFaces, swapSections, pluginFile } from "./web-lib.mjs";
 import { releaseCursor } from "./web-finish.mjs";
 
 const args = process.argv.slice(2);
@@ -96,7 +96,14 @@ return page.children.some((n) => n.name === ${JSON.stringify(board)});`);
   // the build checked against the page screenshot: what drifts or differs is corrected next
   // --fix: an image the check finds missing or empty is placed again (no picture left out)
   await step("page comparison", () => node("web-compare.mjs", out, "--file", file, "--root", root, "--fix"));
-  // the site's colors, fonts and grid are kept: never adapted to the file's tokens (the designer's rule)
+  // the site's colors and grid are kept, never adapted to the file's tokens; its texts take the file's text styles
+  // when there are some (both the designer's rules)
+  await step("text styles", async () => {
+    const r = await bindTextStyles(rpc, root);
+    if (r.error) throw new Error(r.error);
+    if (r.texts?.length) console.log(`text styles: ${r.texts.join(", ")}`);
+    if (r.far?.length) console.log(`text styles: none near for ${r.far.join(", ")}`);
+  });
   // a section already in the full-page frame is rebuilt there, in place (the check above ran on the
   // rebuilt section alone); not found there = it stays in its own frame
   if (home && parts.length) await step("in-place redo", async () => {

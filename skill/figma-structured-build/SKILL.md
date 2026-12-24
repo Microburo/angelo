@@ -11,10 +11,12 @@ Applies to every Figma design built by script, web rebuilds included.
 
 - `await H.lint(node?, { rule, limit })` checks a build's components against the rules below (selection or page by default) → `{ ms, clean, errors, byRule, issues }`. `npm run web-lint` = same rules on frozen captures, no Figma
 - `await H.brand()` reads the file's colors, text styles and grids; `await H.adapt(node, { dry: true })` reports what a frame from elsewhere would take from them; `H.adapt(node, { grid: false })` applies. `npm run adapt-check` tests the matching without Figma
+- `await H.textStyles(node, { dry: true })` = texts only: puts each text on the nearest text style of the file, keeps those with none near (`far`), leaves colors alone. Run it on the components frame first, then on the pages
 - `node tools/web-rename.mjs [case…]` reports the names today's pipeline gives components already in Figma; `--apply` renames them in place, nothing rebuilt
 
 ## Rules
 
+- The file has text styles → every text uses them first; a raw font only when none fits, said in the report
 - Everything in auto layout, 0 absolute child
 - Fewest components and variants, but repeated ≥ 2 → component; met once → component only for a nav, header, footer, filter bar or search bar
 - Media card = 1 component, 1 variant axis Width (size is a variant), 1 boolean per group (badge, text + price, "+"), badge a nested component

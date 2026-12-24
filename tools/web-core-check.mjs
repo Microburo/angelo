@@ -11,7 +11,7 @@ import { layoutTree } from "./web-layout.mjs";
 import { runBuild } from "./web-run.mjs";
 import { sha1 } from "./web-sha1.mjs";
 import { swapIcons } from "./web-icons-run.mjs";
-import { adaptToFile, missingFamilies } from "./web-finish.mjs";
+import { adaptToFile, bindTextStyles, missingFamilies } from "./web-finish.mjs";
 
 const MAX_KB = 400;
 const MAX_MS = 1000;
@@ -131,8 +131,9 @@ box.runClosing = vm.runInContext(`async (text) => {
   icons.ms = 0;
   const none = await WebCore.swapIcons({ rpc, caps: [{ boxes: [] }], root: "ROOT" });
   const adapted = await WebCore.adaptToFile(rpc, "ROOT");
+  const styled = await WebCore.bindTextStyles(rpc, "ROOT");
   const fonts = await WebCore.missingFamilies(rpc, cap);
-  return JSON.stringify({ sent, icons, none, adapted, fonts });
+  return JSON.stringify({ sent, icons, none, adapted, styled, fonts });
 }`, box);
 const nodeClosing = async (text) => {
   const sent = [];
@@ -142,8 +143,9 @@ const nodeClosing = async (text) => {
   icons.ms = 0;
   const none = await swapIcons({ rpc, caps: [{ boxes: [] }], root: "ROOT" });
   const adapted = await adaptToFile(rpc, "ROOT");
+  const styled = await bindTextStyles(rpc, "ROOT");
   const fonts = await missingFamilies(rpc, cap);
-  return JSON.stringify({ sent, icons, none, adapted, fonts });
+  return JSON.stringify({ sent, icons, none, adapted, styled, fonts });
 };
 const closed = await box.runClosing(JSON.stringify(LUCIDE));
 if (closed !== (await nodeClosing(JSON.stringify(LUCIDE)))) {
@@ -158,8 +160,8 @@ if (real !== (await nodeClosing(shadcn)) || !JSON.parse(real).sent[0].includes("
   console.log("  DIFF closing passes, shadcn capture");
 }
 const c = JSON.parse(closed);
-// (exec sent: 1 table, 1 owners, 1 pass, then 3 for the adaptation and 1 for the fonts; a capture without Lucide sends none)
-if (c.sent.length !== 7 || c.icons.total !== 1 || !c.sent[1].includes('["chevron-up"]') || !c.sent[1].includes('["clock-2"]') || !c.sent[2].includes('await walk(await H.byId("ROOT"))') || !c.adapted.skipped || c.fonts[0] !== "Geist" || c.none.total !== 0) {
+// (exec sent: 1 table, 1 owners, 1 pass, then 3 for the adaptation, 3 for the text styles and 1 for the fonts; a capture without Lucide sends none)
+if (c.sent.length !== 10 || c.icons.total !== 1 || !c.sent[1].includes('["chevron-up"]') || !c.sent[1].includes('["clock-2"]') || !c.sent[2].includes('await walk(await H.byId("ROOT"))') || !c.adapted.skipped || c.fonts[0] !== "Geist" || c.none.total !== 0) {
   fails += 1;
   console.log(`  DIFF closing passes, content: ${c.sent.length} exec, ${JSON.stringify(c.icons)}`);
 }

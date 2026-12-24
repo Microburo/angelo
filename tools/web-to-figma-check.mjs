@@ -73,6 +73,7 @@ try {
   check("stage does not empty an existing frame", stage && !stage.includes("k.remove()"));
   check("stage does not resize an existing frame", stage && !stage.includes("prev.resize"));
   check("site colors kept: no adaptation sent", !sent.some((c) => c.includes("H.adapt(")));
+  check("texts put on the file's text styles", sent.some((c) => c.includes("H.textStyles(")));
 
   const bin = join(dir, "bin");
   mkdirSync(bin);

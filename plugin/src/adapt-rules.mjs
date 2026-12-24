@@ -2,7 +2,7 @@
 // read by the plugin (H.adapt) and by tools/adapt-check.mjs.
 //
 // Color token: { id?, kind: "variable"|"style"|"raw", name, r, g, b, opacity } (channels 0..1)
-// Text token: { id?, name, family, style, size, lh? } (lh: line height in px, null = auto)
+// Text token: { id?, name, family, style, size, lh?, caps? } (lh: line height in px, null = auto; caps: the style writes in capitals)
 
 const linear = (v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
 
@@ -85,14 +85,39 @@ export const sameText = (t, s) =>
   // a value merely in use (no style) carries no line height: setting it leaves the run's own
   && (s.lh === undefined || ((t.lh ?? null) === null || s.lh === null ? (t.lh ?? null) === s.lh : Math.abs(t.lh - s.lh) <= 0.5));
 
-export const nearestText = (t, list, { exact = false } = {}) => {
+// How a run reads: true = capitals, false = lowercase in it, null = neither (a figure, a lone capital: "43", "M").
+export const capsOf = (chars, textCase) => {
+  if (textCase === "UPPER") return /\p{L}/u.test(chars) ? true : null;
+  if (/\p{Ll}/u.test(chars)) return false;
+  return (chars.match(/\p{Lu}/gu) || []).length > 1 ? true : null;
+};
+// A sign drawn with a font ("+", an arrow) is no wording: no text style is meant for it.
+export const isWording = (chars) => /[\p{L}\p{N}\p{Sc}]/u.test(chars);
+
+// A style in capitals would rewrite a text in lowercase, and a style without them undoes a run's own capitals
+// (`forced`: they come from the run's case setting, not from its characters).
+const CASE_COST = 0.3;
+const fitsCase = (t, s) => !(t.caps === false && s.caps) && !(t.forced && s.id && !s.caps);
+const caseCost = (t, s) => ((t.caps === true && !s.caps) || (t.caps === null && s.caps) ? CASE_COST : 0);
+
+// `near`: a text joins a style of the file only as the same voice at a neighbouring size: same family, same slant,
+// a weight step at most (a bold word stays bold), 20 % in size. A site in another font keeps its texts.
+const NEAR_SIZE = 0.2, NEAR_WEIGHT = 200, LEADING_COST = 0.2;
+const isNear = (t, s) =>
+  !!s.id && t.family === s.family && isItalic(t.style) === isItalic(s.style)
+  && Math.abs(Math.log(t.size / s.size)) <= NEAR_SIZE && Math.abs(weightOf(t.style) - weightOf(s.style)) <= NEAR_WEIGHT;
+// between two styles of one size, the line height decides
+const leadingCost = (t, s) => (t.lh && s.lh ? Math.abs(Math.log((t.lh / t.size) / (s.lh / s.size))) * LEADING_COST : 0);
+
+export const nearestText = (t, all, { exact = false, near = false } = {}) => {
+  const list = all.filter((s) => fitsCase(t, s) && (!near || isNear(t, s)));
   if (exact) {
     const s = list.find((x) => sameText(t, x));
     return list.length ? (s ? { token: s, dist: 0, far: false } : { token: list[0], dist: Infinity, far: true }) : null;
   }
   let best = null, dist = Infinity;
   for (const s of list) {
-    const d = textDistance(t, s);
+    const d = textDistance(t, s) + caseCost(t, s) + (near ? leadingCost(t, s) : 0);
     if (d < dist) { best = s; dist = d; }
   }
   return best && { token: best, dist, far: dist > FAR_TEXT };

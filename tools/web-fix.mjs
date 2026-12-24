@@ -1,7 +1,8 @@
 // Deterministic self-correction of a web-to-figma frame (web-to-figma skill step 6), in seconds:
 // every drawn leaf of the capture (text, svg, image) is paired with its Figma node by geometry and
 // content, then fixed in place, class by class:
-//   1. metrics — a text off its captured font size or line height (snapped onto a brand style) → both
+//   1. metrics — a text off its captured font size or line height → both
+//               (never on a text on one of the file's text styles: the style wins, no letter spacing nudge either)
 //   1. round  — a hugging text box Figma rounded to whole pixels → fixed at line height × lines
 //   1. width  — a text far wider or narrower than its captured box with another line count → its box width
 //   2. lines  — a text that still wraps into another line count → letter spacing nudged (±0.6 px max)
@@ -108,7 +109,7 @@ const walk = (n, chain) => {
   const box = { x: b.x - R.x, y: b.y - R.y, w: b.width, h: b.height };
   if (n.type === "TEXT") {
     const lh = n.lineHeight !== figma.mixed && n.lineHeight.unit === "PIXELS" ? n.lineHeight.value : (n.fontSize !== figma.mixed ? n.fontSize * (n.lineHeight !== figma.mixed && n.lineHeight.unit === "PERCENT" ? n.lineHeight.value / 100 : 1.2) : 0);
-    out.leaves.push({ kind: "text", id: n.id, chain, ...box, text: n.characters, lh, fs: n.fontSize !== figma.mixed ? n.fontSize : null, align: n.textAlignHorizontal, sizing: n.layoutSizingHorizontal, resize: n.textAutoResize, ls: n.letterSpacing !== figma.mixed && n.letterSpacing.unit === "PIXELS" ? n.letterSpacing.value : null, lsPx: n.letterSpacing === figma.mixed || n.fontSize === figma.mixed ? null : n.letterSpacing.unit === "PIXELS" ? n.letterSpacing.value : n.letterSpacing.value / 100 * n.fontSize, font: n.fontName === figma.mixed ? null : n.fontName, fams: n.fontName === figma.mixed ? [...new Set(n.getStyledTextSegments(["fontName"]).map((s) => s.fontName.family))] : null });
+    out.leaves.push({ kind: "text", id: n.id, styled: n.textStyleId === figma.mixed || !!n.textStyleId, chain, ...box, text: n.characters, lh, fs: n.fontSize !== figma.mixed ? n.fontSize : null, align: n.textAlignHorizontal, sizing: n.layoutSizingHorizontal, resize: n.textAutoResize, ls: n.letterSpacing !== figma.mixed && n.letterSpacing.unit === "PIXELS" ? n.letterSpacing.value : null, lsPx: n.letterSpacing === figma.mixed || n.fontSize === figma.mixed ? null : n.letterSpacing.unit === "PIXELS" ? n.letterSpacing.value : n.letterSpacing.value / 100 * n.fontSize, font: n.fontName === figma.mixed ? null : n.fontName, fams: n.fontName === figma.mixed ? [...new Set(n.getStyledTextSegments(["fontName"]).map((s) => s.fontName.family))] : null });
     return;
   }
   const img = Array.isArray(n.fills) && n.fills.some((f) => f.visible !== false && f.type === "IMAGE");
@@ -226,8 +227,8 @@ for (const o of ops) {
     n.fills = [{ type: "SOLID", color: { r: o.rgb[0] / 255, g: o.rgb[1] / 255, b: o.rgb[2] / 255 } }];
     done.push(o);
   } else if (o.op === "metrics") {
-    // a text snapped onto the nearest brand style (adaptText) takes the captured size, line height and
-    // letter spacing back (a styled text leaves its style: the site's metrics win)
+    // a text off its capture takes the captured size, line height and letter spacing back (never a text on a
+    // style of the file: left out when the ops are listed)
     if (o.n && (await usedBeyond(n, o.n))) continue;
     await fontsOf(n);
     if (o.font) await figma.loadFontAsync(o.font);
@@ -548,7 +549,8 @@ for (const { c, f } of pairs) {
   const foreignRun = face && !f.font && f.fams?.some((m) => m !== face.family);
   const otherLs = c.ls != null && f.lsPx != null && Math.abs(f.lsPx - c.ls) >= 0.05;
   // an input's placeholder has no captured line height ("normal"): its face and size still come back
-  if (c.fs && f.fs && (otherFace || foreignRun || otherLs || Math.abs(f.fs - c.fs) >= 0.5 || (c.lh && Math.abs(f.lh - c.lh) >= 1))) textOps.push({ op: "metrics", id: f.id, fs: c.fs, lh: c.lh || null, ls: c.ls ?? null, ...(otherFace ? { font: face } : foreignRun ? { font: face, runs: true } : {}), why: `${otherFace ? `${f.font.family} ${f.font.style} → ${face.family} ${face.style}, ` : foreignRun ? `runs on ${f.fams.filter((m) => m !== face.family).join("/")} → ${face.family} ${face.style}, ` : ""}${f.fs}/${Math.round(f.lh * 10) / 10}${otherLs ? ` ls ${Math.round(f.lsPx * 100) / 100}` : ""} → ${c.fs}/${c.lh}${otherLs ? ` ls ${c.ls}` : ""} px` });
+  // a text on one of the file's styles keeps it: the captured metrics would unlink it
+  if (!f.styled && c.fs && f.fs && (otherFace || foreignRun || otherLs || Math.abs(f.fs - c.fs) >= 0.5 || (c.lh && Math.abs(f.lh - c.lh) >= 1))) textOps.push({ op: "metrics", id: f.id, fs: c.fs, lh: c.lh || null, ls: c.ls ?? null, ...(otherFace ? { font: face } : foreignRun ? { font: face, runs: true } : {}), why: `${otherFace ? `${f.font.family} ${f.font.style} → ${face.family} ${face.style}, ` : foreignRun ? `runs on ${f.fams.filter((m) => m !== face.family).join("/")} → ${face.family} ${face.style}, ` : ""}${f.fs}/${Math.round(f.lh * 10) / 10}${otherLs ? ` ls ${Math.round(f.lsPx * 100) / 100}` : ""} → ${c.fs}/${c.lh}${otherLs ? ` ls ${c.ls}` : ""} px` });
   const want = capLines(c);
   const width = c.tw ?? c.w;
   if (want && linesOf(f) !== want && Math.abs(f.w - width) > TOL && !f.text.includes("\n")) textOps.push({ op: "width", id: f.id, w: width, why: `${Math.round(f.w)} → ${width} px` });
@@ -583,7 +585,7 @@ for (const { c, f } of pairs) {
   for (const { c, f } of pairs) {
     if (c.kind !== "text" || !f.lh) continue;
     const lines = Math.max(1, Math.round(f.h / f.lh)), h = Math.round(f.lh * lines * 100) / 100;
-    const need = !metric.has(f.id) && (f.resize === "WIDTH_AND_HEIGHT" || f.resize === "HEIGHT") && Math.abs(f.h - h) > 0.3;
+    const need = !f.styled && !metric.has(f.id) && (f.resize === "WIDTH_AND_HEIGHT" || f.resize === "HEIGHT") && Math.abs(f.h - h) > 0.3;
     const id = f.id.startsWith("I") ? mainOf(f.id) : f.id, k = `${Math.round(f.w * 2)}/${lines}/${f.text}`;
     const prev = round.get(id);
     if (prev && prev.k !== k) round.set(id, { k: null });
@@ -597,7 +599,7 @@ else for (let i = 0; i < textOps.length; i += 10) fixed.push(...(await show(APPL
 if (textOps.length) fig = await rpc(READ, "fix · re-read");
 pairs = pair(fig);
 const lineOps = pairs
-  .filter(({ c, f }) => c.kind === "text" && capLines(c) && f.lh && linesOf(f) !== capLines(c) && !f.text.includes("\n"))
+  .filter(({ c, f }) => c.kind === "text" && !f.styled && capLines(c) && f.lh && linesOf(f) !== capLines(c) && !f.text.includes("\n"))
   .map(({ c, f }) => ({ op: "lines", id: f.id, lh: f.lh, lines: capLines(c), ls: f.ls, why: `${linesOf(f)} → ${capLines(c)} lines` }));
 if (lineOps.length && !dry) {
   fixed.push(...(await show(APPLY(lineOps), "fix · lines")));

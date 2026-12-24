@@ -5,7 +5,8 @@
 // text, local_figma_use runs arbitrary Plugin API JS. Same plugin, same undo
 // model, same file guard.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { channelContent, noteLine } from "./note-line.mjs";
@@ -20,7 +21,17 @@ const here = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.ANGELO_PORT ?? 8787);
 const BASE = `http://127.0.0.1:${PORT}`; // shown by angelo_status
 
-const MAX_RESULT = 50_000; // chars — anti context-blowup cap on exec results
+// An exec result over MAX_RESULT chars fills the session's context (then a compaction makes the
+// designer wait): the reply is its start and the path of the whole.
+const MAX_RESULT = 12_000;
+const RESULT_START = 4_000;
+let results = 0;
+function keepResult(body) {
+  const path = join(tmpdir(), "angelo-results", `${process.pid}-${++results}.json`);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, body, { mode: 0o600 });
+  return path;
+}
 
 const PLUGIN_HINT =
   "Angelo plugin closed in Figma Desktop. Open it (Plugins → Development → Angelo) and leave it open.";
@@ -104,23 +115,26 @@ server.registerTool(
   {
     title: "Figma local exec",
     description:
+      "To inspect layers (names, sizes, texts, layout, colors, styles), call angelo_read, one or several ids at once: no " +
+      "script to write. This tool changes the file, or reads what angelo_read does not give. " +
       "Run Figma Plugin API JS (~56 ms) in the file where the Angelo plugin is open (Figma Desktop, local " +
       "fonts). Reply starts with [file › page]; `file` refuses any other file. Plain Plugin API only (no " +
-      "figma.createAutoLayout / node.query / node.set / node.screenshot). Not atomic: on error, earlier changes " +
-      "stay; one script = one undo step. In scope: `figma` + `H`: hex(h), solid(h,opacity?), byId(id)*, " +
+      "figma.createAutoLayout / node.query / node.set / node.screenshot); async forms only: getMainComponentAsync(), " +
+      "setTextStyleIdAsync(id), page.loadAsync() before its children. Not atomic: on error, earlier changes " +
+      "stay; one script = one undo step. In scope: `figma` + `H`: hex('#f00') → rgb, hex(color) → '#FF0000', solid(h|color,opacity?), byId(id)*, " +
       "find(root,name), findAll(root,predOrName), frame({layoutMode,name,spacing,padding,fills,parent}), " +
-      "text(chars,{font,style,size,fills,name,parent})*, loadFonts(root)* [every font under root], " +
+      "text(chars,{textStyle,font,style,size,fills,name,parent})* [file's text styles first; textStyle = label/name to choose, null = raw font], " +
+      "textStyles(node,{dry})* [existing texts onto the file's nearest text styles, colors untouched], loadFonts(root)* [every font under root], " +
       "varByName(name)*, style(label|name)* / variable(label|name)* [local style or variable from a read label like p.x or t.x, or its Figma name; null if none], bindFill(node,variable), shot(node,scale?)* [PNG, longest side ≤1024, max 6], " +
       "pause(ms)* [lets Figma repaint], cursor(name?)* → c.stage({name,width,height?,after?|x,y})* [empty root " +
       "frame shown at once], c.to(node|[x,y]), c.idle(ms), c.reveal(node), c.ring.follow(node|null), c.done() " +
-      "— live agent cursor + ring, removed when the exec ends. * = async. Timeout 30 s. To read a design, " +
-      "use angelo_read.",
+      "— live agent cursor + ring, removed when the exec ends. * = async. Timeout 30 s.",
     // Both arguments stay loose on purpose: a schema rejection would surface as a
     // protocol error, and callers expect a readable isError instead.
     inputSchema: {
       code: z.any().optional().describe("Plugin API JS (`figma`, `H` in scope), top-level await + return"),
       file: z.any().optional().describe("Expected figma.root.name — refused in any other file"),
-      note: z.any().optional().describe("Note id being worked on: the change is recorded behind the note's Undo button (fetched nodes and up to 400 layers below are kept; create nodes with H.frame/H.text, H.keep(node) anything else, `undo` names what is not covered)"),
+      note: z.any().optional().describe("Note id being worked on, only on a script that changes the file (slower: layers are recorded before and after): the change is recorded behind the note's Undo button (fetched nodes and up to 400 layers below are kept; create nodes with H.frame/H.text, H.keep(node) anything else, `undo` names what is not covered)"),
       finish: z.any().optional().describe("with note: reply text — on success the note is marked done (simple note = this one call)"),
       agent: AGENT_ARG,
     },
@@ -168,9 +182,13 @@ server.registerTool(
 
     let body = JSON.stringify(result.value ?? null);
     if (body.length > MAX_RESULT) {
+      let path = null;
+      try {
+        path = keepResult(body);
+      } catch {}
       body =
-        body.slice(0, MAX_RESULT) +
-        `\n… [truncated: ${body.length} chars in total — return less data]`;
+        body.slice(0, path ? RESULT_START : MAX_RESULT) +
+        `\n… [cut: ${body.length} chars${path ? `, in full: ${path} (grep it)` : ""} — return only the fields you need]`;
     }
     const done = await finishNote(note, finish, { soft: true });
     const head = [where, result.undo ? `(undo ${result.undo})` : "", done].filter(Boolean).join(" ");
@@ -221,14 +239,14 @@ server.registerTool(
   {
     title: "Angelo read",
     description:
-      "Read the Figma selection (or a node, or the page) as Angelo: manifest of what the scope references " +
+      "Read the Figma selection (or one or several nodes, or the page) as Angelo: manifest of what the scope references " +
       "(variables with alias targets, styles, components, fonts; any local label stays writable) + surface tree with numbered holes <chunk n>; angelo_expand opens a hole. Defaults " +
       "are omitted: no at: on auto-layout children, no autosize: when size: implies it, no text prop equal " +
       "to the bound style. A `# warn` section lists where the render differs from the declared props (invisible " +
       "opacity, clipped child, missing font, raw hex equal to a token, vector regions inside components) " +
       "each ending with `→ <fix op>`; its nodes are writable by angelo_apply without another read.",
     inputSchema: {
-      target: z.string().optional().describe('"selection" (default), "page", or a node id like "1:234"'),
+      target: z.union([z.string(), z.array(z.string())]).optional().describe('"selection" (default), "page", a node id like "1:234", or several: ["1:234", "1:240"]'),
       budget: z.number().optional().describe("token budget per chunk (default 4000)"),
       manifest: z.string().optional().describe('"full" lists every local variable and style (default "used")'),
       agent: AGENT_ARG,

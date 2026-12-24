@@ -12,7 +12,7 @@ Channel: Figma plugin "Angelo" (must stay open) → bridge :8787 → MCP `angelo
 | Need | Tool |
 |---|---|
 | Is the plugin there, what is selected | `angelo_status` |
-| Read a design (selection, `page`, `1:234`) | `angelo_read` — never walk the tree by hand |
+| Read a design (selection, `page`, `1:234`, several ids at once) | `angelo_read` — never walk the tree by hand |
 | Detail of a hole `<chunk n>` or one node | `angelo_expand` |
 | Write anything the read vocabulary expresses | `angelo_apply` |
 | Gradients, images, mixed text, vectors, plugin data, anything else | `local_figma_use` (JS, helpers `H`, 1 exec = 1 undo) |
@@ -46,6 +46,7 @@ Notation:
 
 ## Writing rules
 
+- The file has text styles → use them first: `font:t.*` in `angelo_apply`; in `local_figma_use`, `H.text` takes the closest one by itself (`textStyle` to choose), `H.textStyles(node, {dry:true})` then without `dry` puts existing texts on them (texts only, colors untouched). A raw font only when no style fits, and say so.
 - Reuse manifest labels: `fill:c.surface.default`, `font:t.display-l`, `pad:n.space-4`. The manifest lists only referenced tokens (`# +N … not listed`); any other local variable/style is writable by its slug; `angelo_read` with `manifest:"full"` lists them all. In `local_figma_use`: `await H.style(label)` / `await H.variable(label)` (label or Figma name → the local style / variable; null if none, an error naming the candidates if several match). A raw number on a bound field **unbinds** it: only on purpose.
 - `gap` / `pad` / `align` need autolayout (`row` / `col`), else refused. `size:fill,…` needs an autolayout parent.
 - Instances: `ref:(cmp.x){size:l}` switches variant (overrides survive); `ov:{label="…", icon=on}` sets instance props; INSTANCE_SWAP takes a `cmp.*` label.
@@ -90,4 +91,6 @@ Mobile version of a desktop frame → `mobile-from-desktop` (`mobile-from-deskto
 - "plugin disconnected" → ask the user to open Plugins → Development → Angelo; never fall back to another Figma MCP silently.
 - Batch refused "changed since read" → re-read the node, recompute, resend.
 - Note's Undo after `local_figma_use`: fetched nodes and up to 400 layers below are covered; past that, `undo` in the reply names the roots left out → `H.keep(node)` the layers the script changes.
+- Note stays Waiting/Pending (#207, #208, 21/12/2026) = no session listens: loading `angelo` / `angelo-notes` only loads instructions · notes arrive only through Monitor on `node bridge/src/watch.mjs` (cwd = angelo repo, `timeout_ms` 1800000, re-arm at each expiry) or a channel session (`angelo` in a terminal) · `angelo_status` "extension: no panel open, channel: off" with the plugin connected = nobody listening, the panel does not tell the two apart
+- Intentionally blank cell (text hidden, divider kept): opacity 0 on the TEXT child only, instance at opacity 1 (instance at 0 hides its own stroke) · `# warn` "renders nothing → op:1" on such cells = do NOT apply, it would show the hidden text
 - `clone()` inside a `local_figma_use` with `note:` → reply says "no revertible change": the copies are not behind Undo (observed 01/12/2026, 2 clones of a frame) → say so in the reply, the designer deletes them by hand.

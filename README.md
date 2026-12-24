@@ -185,7 +185,7 @@ Several agents can share one bridge: each tool takes an `agent` parameter, and e
 
 The plugin panel doubles as a note board. The designer selects layers, writes a note, can attach files, mention layers or components, and pick a skill or a model for it. The agent:
 
-1. watches for notes: `node bridge/src/watch.mjs`, run under Claude Code's Monitor, emits one JSON line per event;
+1. watches for notes: `node bridge/src/watch.mjs`, run under Claude Code's Monitor, emits one JSON line per event, then the tree of a short target;
 2. makes the change from what the event already carries, and records a reverse patch for every write;
 3. replies in the panel with a short summary and an after picture.
 

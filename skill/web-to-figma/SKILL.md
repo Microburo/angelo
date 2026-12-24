@@ -30,7 +30,8 @@ Applies to every step (capture, build, fix, check, patch).
 
 0. First tool call of the request, no reading, grep or analysis before it: `node tools/web-to-figma.mjs <url> [--exclude "<overlay text regex>"]` → root frame in Figma ~1 s in, then capture, site fonts (`fonts.mjs`) and build fill it (`web-build --root`). `--file` only to target a file other than the one the plugin is open in. Fix afterwards
    - Phone version: `--width 430`, or the plugin's `mobile` switch on before pasting the URL (any width < 700). Captured as the site serves a phone (isMobile, touch, iPhone UA), frame `<host> · 430`, case dir `tests/web/<case>-430`; same judging and self-correction
-   - **Site colors always kept**: the build never adapts the frame to the file's tokens (no nearest color, no text style snap, no grid), even in a file with its own variables. `H.adapt` runs only when the user asks for it on a frame
+   - **Site colors always kept**: the build never adapts colors or grid to the file's tokens, even in a file with its own variables. `H.adapt` runs only when the user asks for it on a frame
+   - **The file's text styles first**: once compared with the page, every text takes the nearest text style of the file (`bindTextStyles` → `H.textStyles`: same family and slant, close weight, size within ~20 %, capitals respected); a text with no style near keeps its own font and size, and is reported. A file without text styles is left as built
 1. Capture → skill `web-capture` (`tools/web-capture.mjs`, `--shot` to spot overlays)
 2. Raw build at once: `node tools/web-build.mjs <out.json> --file <file> --height <h> --exclude "<overlay text regex>" --font <fallback> --name "<host> · capture brute" [--max-img n]` → flat absolute frame with images, the first display, **never the deliverable**
 3. Structured build → skill `figma-structured-build`: write a build script from the capture measurements, block by block in reading order

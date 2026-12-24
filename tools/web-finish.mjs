@@ -5,15 +5,20 @@
 // Detached and polled: on a big frame with Figma in the background it outlasts the 30 s of one exec.
 const ADAPT_KEY = "web-adapt";
 const ADAPT_MAX_MS = 15 * 60 * 1000;
-export async function adaptToFile(rpc, root, { grid = true, exactText = false } = {}) {
+export const adaptToFile = (rpc, root, { grid = true, exactText = false } = {}) => detached(rpc, `const node = await H.byId(${JSON.stringify(root)});
+    const brand = await H.brand(new Set([node.id]));
+    if (!brand.ruled) return save({ skipped: true });
+    save(await H.adapt(node, { grid: ${grid}, exactText: ${exactText} }));`);
+
+// The built frame's texts join the file's text styles (same family, neighbouring size); its colors and grid stay the site's
+export const bindTextStyles = (rpc, root) => detached(rpc, `save(await H.textStyles(await H.byId(${JSON.stringify(root)})));`);
+
+async function detached(rpc, body) {
   await rpc(`figma.root.setPluginData(${JSON.stringify(ADAPT_KEY)}, "");
 const save = (o) => figma.root.setPluginData(${JSON.stringify(ADAPT_KEY)}, JSON.stringify(o));
 (async () => {
   try {
-    const node = await H.byId(${JSON.stringify(root)});
-    const brand = await H.brand(new Set([node.id]));
-    if (!brand.ruled) return save({ skipped: true });
-    save(await H.adapt(node, { grid: ${grid}, exactText: ${exactText} }));
+    ${body}
   } catch (e) { save({ error: String(e && e.message) }); }
 })();
 return 1`);

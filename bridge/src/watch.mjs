@@ -1,6 +1,6 @@
-// Notes watcher: pushes each new note from the Angelo panel to stdout, one JSON
-// line per note, with the path of the Angelo read of its target (Monitor
-// truncates long events, so the read itself goes to a file). Meant to run under Claude
+// Notes watcher: pushes each new note from the Angelo panel to stdout: a JSON line
+// with the path of the Angelo read of its target, then the tree of a short target
+// (watchLines keeps each event under what Monitor truncates). Meant to run under Claude
 // Code's Monitor tool, so the session is woken by notes instead of holding a
 // blocking note_get wait call. Keeps the panel's "Claude ready" on while it runs.
 // The loop itself is the shared notes feed (feed.mjs); a newer receiver (a channel
@@ -11,8 +11,21 @@
 import { fileURLToPath } from "node:url";
 import { makeClient } from "./client.mjs";
 import { startFeed } from "./feed.mjs";
+import { watchLines } from "./note-line.mjs";
 
-const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+// Monitor joins lines printed close together into one event, cut as a whole: two notes in a row
+// are printed apart.
+const GAP = 500;
+let free = 0;
+const print = (lines) => {
+  const now = Date.now();
+  const at = Math.max(now, free);
+  free = at + GAP;
+  const write = () => process.stdout.write(lines.join("\n") + "\n");
+  if (at === now) write();
+  else setTimeout(write, at - now);
+};
+const emit = (obj) => print([JSON.stringify(obj)]);
 
 const client = makeClient({ role: "watch", entry: fileURLToPath(import.meta.url) });
 
@@ -26,8 +39,9 @@ const outdated = setInterval(() => {
 const feed = startFeed({
   client,
   receiver: `watch-${process.pid}`,
-  onNote: ({ id, agent, ...line }) => emit(line),
+  onNote: (event) => print(watchLines(event)),
   onStatus: (status) => emit({ status }),
 });
 await feed.done;
+await new Promise((r) => setTimeout(r, Math.max(0, free - GAP - Date.now()) + 20)); // the last event may still wait its turn
 process.exit(0);

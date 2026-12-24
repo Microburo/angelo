@@ -156,7 +156,7 @@ return { swapped: true, parts: done, removed: leftover };`);
 
 const run = promisify(execFile);
 const sips = (...a) => run("sips", a, { timeout: 30000 });
-export { adaptToFile } from "./web-finish.mjs";
+export { adaptToFile, bindTextStyles } from "./web-finish.mjs";
 
 // Downloads srcs ({id, src, w, h}) into imgDir as img-<id>.<native format>, `pool` at a time,
 // in the given order. get(id) → promise of { id, svg } | { id, url, size } | null; ready(id) once settled.

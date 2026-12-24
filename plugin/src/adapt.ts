@@ -3,7 +3,7 @@
 // when a token can be bound. In place, nothing is rebuilt; { dry: true } reports the mapping and writes nothing.
 // Components are not swapped yet: the frame keeps its own, adapted.
 
-import { nearestColor, nearestGrid, nearestText, type ColorToken, type GridToken, type TextToken } from "./adapt-rules.mjs";
+import { capsOf, isWording, nearestColor, nearestGrid, nearestText, type ColorToken, type GridToken, type TextRun, type TextToken } from "./adapt-rules.mjs";
 
 const YIELD_MS = 250; // work between two yields: a long walk must not freeze Figma, and a yield costs up to 1 s when Figma is in the background
 const HARVEST_MAX = 20000; // nodes read to learn a file's values when it declares none
@@ -53,7 +53,12 @@ const colorOfStyle = (s: PaintStyle): ColorToken | null => {
 };
 // line height in px, null = auto
 const lhPx = (lh: LineHeight, size: number): number | null => (lh.unit === "PIXELS" ? lh.value : lh.unit === "PERCENT" ? (lh.value * size) / 100 : null);
-const textOfStyle = (s: TextStyle): TextToken => ({ id: s.id, name: s.name, family: s.fontName.family, style: s.fontName.style, size: s.fontSize, lh: lhPx(s.lineHeight, s.fontSize) });
+export const textOfStyle = (s: TextStyle): TextToken => ({ id: s.id, name: s.name, family: s.fontName.family, style: s.fontName.style, size: s.fontSize, lh: lhPx(s.lineHeight, s.fontSize), caps: s.textCase === "UPPER" });
+const RUN_FIELDS = ["fontName", "fontSize", "textStyleId", "lineHeight", "textCase", "textDecoration"] as const;
+const runOf = (seg: Pick<StyledTextSegment, "characters" | "fontName" | "fontSize" | "lineHeight" | "textCase">): TextRun => ({
+  family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize, lh: lhPx(seg.lineHeight, seg.fontSize),
+  caps: capsOf(seg.characters, seg.textCase), forced: seg.textCase === "UPPER",
+});
 
 // A page parsed from a site earlier is that site's look, not the file's rules (the web build tags what it creates)
 const builtFromWeb = (n: any): boolean => n.type !== "PAGE" && (!!n.getPluginData("w") || !!n.children?.[0]?.getPluginData("w"));
@@ -255,12 +260,14 @@ const localMains = async (root: any): Promise<any[]> => {
 
 // await H.adapt(node, { dry: true }) reports · H.adapt(node) applies · no node = the selection · { grid: false } leaves the frame's grid and width
 // · { exactText: true } binds a text only to a style it already is (a faithful site build keeps the site's metrics)
-export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean; exactText?: boolean }): Promise<AdaptReply> => {
+// · { textOnly: true } = H.textStyles: colors, grid and width untouched, each text joins the file's nearest text style (`near`)
+export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean; exactText?: boolean; textOnly?: boolean }): Promise<AdaptReply> => {
   const t0 = Date.now();
   const root = target ?? (figma.currentPage.selection.length === 1 ? figma.currentPage.selection[0] : null);
   if (!root) throw new Error("H.adapt: pass a node or select one frame");
   const dry = !!opts?.dry;
-  const exact = { exact: !!opts?.exactText };
+  const textOnly = !!opts?.textOnly;
+  const match = { exact: !!opts?.exactText, near: textOnly };
   const brand = await readBrand(new Set([root.id]));
   const colorMap = new Map<string, number>(), textMap = new Map<string, number>();
   const tally = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) || 0) + 1);
@@ -292,10 +299,10 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
       const texts: TextNode[] = scope.type === "TEXT" ? [scope] : scope.findAllWithCriteria ? scope.findAllWithCriteria({ types: ["TEXT"] }) : [];
       for (const n of texts) {
         await breathe();
-        for (const seg of n.getStyledTextSegments(["fontName", "fontSize", "textStyleId", "lineHeight"])) {
+        for (const seg of n.getStyledTextSegments([...RUN_FIELDS])) {
           want(seg.fontName);
           if (seg.textStyleId) continue;
-          const m = nearestText({ family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize, lh: lhPx(seg.lineHeight, seg.fontSize) }, brand.texts, exact);
+          const m = nearestText(runOf(seg), brand.texts, match);
           if (m && !m.far) want({ family: m.token.family, style: m.token.style });
         }
       }
@@ -360,13 +367,15 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
   };
 
   const adaptText = async (n: TextNode, bg: Backdrop): Promise<void> => {
-    const segs = n.getStyledTextSegments(["fontName", "fontSize", "textStyleId", "fills", "fillStyleId", "lineHeight"]);
+    const segs = n.getStyledTextSegments([...RUN_FIELDS, "fills", "fillStyleId"]);
     for (const seg of segs) {
       // In an instance a run inherits the style of its adapted main and keeps its own size: styled, yet off the style.
       const held = seg.textStyleId ? brand.texts.find((t) => t.id === seg.textStyleId) : undefined;
       const offStyle = !!held && (Math.abs(held.size - seg.fontSize) > 0.01 || held.family !== seg.fontName.family || held.style !== seg.fontName.style);
-      const m = !seg.textStyleId || offStyle ? nearestText({ family: seg.fontName.family, style: seg.fontName.style, size: seg.fontSize, lh: lhPx(seg.lineHeight, seg.fontSize) }, brand.texts, exact) : null;
-      if (m?.far && !exact.exact) far.add(`${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} → ${m.token.name} (${m.dist.toFixed(2)}, kept)`);
+      const open = (!seg.textStyleId || offStyle) && !(textOnly && !isWording(seg.characters));
+      const m = open ? nearestText(runOf(seg), brand.texts, match) : null;
+      if (textOnly && open && !m) far.add(`${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} (no style near, kept)`);
+      if (m?.far && !match.exact) far.add(`${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} → ${m.token.name} (${m.dist.toFixed(2)}, kept)`);
       if (m && !m.far) {
         tally(textMap, `${seg.fontName.family} ${seg.fontName.style} ${seg.fontSize} → ${m.token.name}`);
         const to = { family: m.token.family, style: m.token.style };
@@ -379,6 +388,8 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
               // Setting the style a run already has keeps its local size: drop the link first.
               if (offStyle) await n.setRangeTextStyleIdAsync(seg.start, seg.end, "");
               await n.setRangeTextStyleIdAsync(seg.start, seg.end, m.token.id);
+              // the style clears a link's underline; set again, it holds beside the style
+              if (seg.textDecoration !== "NONE") n.setRangeTextDecoration(seg.start, seg.end, seg.textDecoration);
             } else {
               n.setRangeFontName(seg.start, seg.end, to);
               n.setRangeFontSize(seg.start, seg.end, m.token.size);
@@ -386,7 +397,7 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
           }
         }
       }
-      if (seg.fillStyleId || seg.fills.length !== 1 || seg.fills[0].type !== "SOLID" || seg.fills[0].boundVariables?.color) continue;
+      if (textOnly || seg.fillStyleId || seg.fills.length !== 1 || seg.fills[0].type !== "SOLID" || seg.fills[0].boundVariables?.color) continue;
       const p = seg.fills[0];
       const c = nearest(p.color, bg);
       if (!c) continue;
@@ -421,8 +432,8 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
     const inner = "children" in n ? backdropOf(n, bg) : bg;
     try {
       if (n.type === "TEXT") await adaptText(n, bg);
-      else await adaptPaints(n, "fills", "fillStyleId", "setFillStyleIdAsync", bg);
-      await adaptPaints(n, "strokes", "strokeStyleId", "setStrokeStyleIdAsync", bg);
+      else if (!textOnly) await adaptPaints(n, "fills", "fillStyleId", "setFillStyleIdAsync", bg);
+      if (!textOnly) await adaptPaints(n, "strokes", "strokeStyleId", "setStrokeStyleIdAsync", bg);
     } catch (e) {
       failed.add(`${name}: ${(e as Error).message}`);
     }
@@ -436,13 +447,16 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
     }
   };
 
+  // no text style in the file: every text keeps its own, nothing to walk for
+  const idle = textOnly && !brand.texts.some((t) => t.id);
+
   // Mains first: an instance's inherited layers then come bound and stay untouched, only its overrides are left.
   const t1 = Date.now();
-  const mains = await localMains(root);
+  const mains = idle ? [] : await localMains(root);
   const t2 = Date.now();
-  const { own, shared, firstUse } = await exclusiveMains(root, mains);
+  const { own, shared, firstUse } = mains.length ? await exclusiveMains(root, mains) : { own: [], shared: [], firstUse: new Map<string, any>() };
   const t3 = Date.now();
-  await loadFonts([...own, root]);
+  if (!idle) await loadFonts([...own, root]);
   const t4 = Date.now();
   // A text style set on a main resets the size its instances override (a 40 px "96%" in a card whose main
   // reads 17 px falls to 17): their runs are read first and written back once the mains are adapted.
@@ -476,12 +490,12 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
       }
     } catch { /* a ghost, or a run the main no longer has */ }
   }
-  await adaptNode(root, contextOf(root));
+  if (!idle) await adaptNode(root, contextOf(root));
   const steps = { brand: t1 - t0, mains: t2 - t1, exclusive: t3 - t2, fonts: t4 - t3, walk: Date.now() - t4 };
 
   // The grid, and the width it was drawn for: full-width sections follow, the content inside keeps its own layout.
   let grid: string | undefined;
-  if (opts?.grid !== false && "layoutGrids" in root && brand.grids.length) {
+  if (!textOnly && opts?.grid !== false && "layoutGrids" in root && brand.grids.length) {
     const g = nearestGrid(root.width, brand.grids)!;
     grid = g.name + (g.width ? ` (${Math.round(root.width)} → ${Math.round(g.width)} px)` : "");
     if (!dry) {
@@ -518,3 +532,6 @@ export const adapt = async (target?: any, opts?: { dry?: boolean; grid?: boolean
   if (failed.size) reply.failed = [...failed].slice(0, 20);
   return reply;
 };
+
+// await H.textStyles(node, { dry }) : the texts of a node on the file's text styles, everything else as it is
+export const textStyles = (target?: any, opts?: { dry?: boolean }): Promise<AdaptReply> => adapt(target, { dry: opts?.dry, textOnly: true });

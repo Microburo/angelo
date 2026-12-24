@@ -1039,7 +1039,11 @@
           const board = r.cfId ? await localExec(`return (await H.byId(${JSON.stringify(r.cfId)})).name`) : null;
           const icons = await WebCore.swapIcons({ rpc: localExec, caps: [cap], root: r.rootId, board, clean: !!board });
           if (icons.total) done.push(`${icons.total} icons`);
-          // the site's colors are kept: never adapted to the file's tokens
+          // the site's colors are kept, never adapted to the file's tokens; its texts take the file's text styles
+          line("text styles…");
+          const styled = await WebCore.bindTextStyles(localExec, r.rootId);
+          if (styled.error) done.push(`text styles: ${styled.error}`);
+          else if (styled.bound) done.push(`${styled.bound} texts on the file's styles`);
           const fonts = await WebCore.missingFamilies(localExec, cap);
           if (fonts.length) done.push(`fallback for ${fonts.join(", ")}`);
           // the build's report, cut to the panel's width: long enough to hover for the rest

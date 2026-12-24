@@ -22,6 +22,7 @@ const FAST = "event is complete: no note_get, no check; one change call with not
 // quietly. Only a bridge still away after QUIET is reported, once, and started again here,
 // unless Figma is closed (the bridge stops with it, on purpose).
 const QUIET = 8000;
+const LOST_RETRY = 500; // before asking what became of a claim whose answer was lost
 export const REPLACED_STATUS = "replaced by a newer Claude session";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -66,14 +67,25 @@ export function startFeed({ client, onNote, onStatus = () => {}, receiver = `fee
   // A new note is claimed at once (the panel shows Working without waiting for Claude's first
   // turn): the bridge gives it an agent (main or a free helper), reads its first target in that
   // agent's own session and takes its before picture, in one call. The read goes to a file.
-  // null = all agents busy (the note comes back once one is free) or the note was deleted.
+  // null = all agents busy or claim lost on the way (the note comes back), or the note was deleted.
   async function claim(it) {
     let got;
     try {
       got = await call(`/notes/${it.id}/claim`, { receiver, session: claudeSession() }, 150000);
     } catch (error) {
       if (/agents busy/.test(error.message) || error.status === 404) return null;
-      return { agent: "main", read: null };
+      // The answer was lost on the way (bridge restarting, long queue): the note itself says whether
+      // the claim went through. Still Pending → null, the next wait gives it back.
+      for (let i = 0; i < 10 && !stopped; i++) {
+        await sleep(LOST_RETRY);
+        try {
+          const now = await call(`/notes/${it.id}`);
+          return now.status === "working" ? { agent: now.agent || "main", read: null } : null;
+        } catch (gone) {
+          if (gone.status === 404) return null;
+        }
+      }
+      return null;
     }
     if (!got.read) return { agent: got.agent, read: got.readError ? `read failed: ${got.readError}` : null };
     const read = join(DATA, "reads", `${it.id}.angelo`);
